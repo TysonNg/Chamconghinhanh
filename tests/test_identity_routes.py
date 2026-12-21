@@ -340,3 +340,27 @@ def test_delete_all_employees_is_project_scoped_and_preserves_history(tmp_path):
     assert c.post('/api/portraits/employees/delete-all', json={'project_id': a['project_id']}).json['archived_count'] == 0
     assert c.get('/api/portraits', query_string={'project_id': a['project_id']}).json['employees'] == []
 
+
+
+def test_project_counts_share_gallery_cache_and_keep_format_filter(tmp_path, monkeypatch):
+    from src.daily_photo_routes import register_daily_photo_routes
+    c, registry = client(tmp_path)
+    register_daily_photo_routes(c.application, lambda: tmp_path / "camera")
+    folder = tmp_path / "camera" / "Site" / "2026-09-01"
+    folder.mkdir(parents=True)
+    (folder / "sample.png").write_bytes(photo().getvalue())
+    (folder / "sample.gif").write_bytes(b"gif")
+    def metrics():
+        site = next(p for p in c.get("/api/projects").json["projects"] if p["name"] == "Site")
+        return site["camera_days_count"], site["camera_total_images"]
+    assert metrics() == (1, 1)
+    with monkeypatch.context() as patch:
+        from pathlib import Path
+        original = Path.iterdir
+        def no_rescan(path):
+            assert path != folder
+            return original(path)
+        patch.setattr(Path, "iterdir", no_rescan)
+        assert c.get("/api/photos/daily?project=Site&period=2026-09").json["days"][0]["image_count"] == 2
+    (folder / "sample.png").unlink()
+    assert metrics() == (0, 0)

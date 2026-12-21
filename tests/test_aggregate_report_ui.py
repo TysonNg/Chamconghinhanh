@@ -39,3 +39,7 @@ def test_summary_tab_has_aggregate_report_list_and_auto_refresh_hook():
     assert "apiGet('/api/aggregate-reports')" in app_js
     assert "loadAggregateReports();" in app_js
     assert app_js.count("navigateToResults('summary')") >= 2
+    assert 'data-delete-aggregate-report>Xóa</button>' in app_js
+    assert "apiPost('/api/aggregate-reports/delete'" in app_js
+    assert 'data-tab="supplement"' not in template
+    assert 'id="tab-supplement"' not in template

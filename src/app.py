@@ -11,6 +11,7 @@ import json
 import queue
 import threading
 from datetime import datetime
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import shutil
 import re
@@ -131,20 +132,10 @@ MAX_WORKERS = 4
 CHAMCONG_DIR = os.path.join(BASE_DIR, "chamcong")
 PORTRAIT_DIR = resolve_portrait_dir(BASE_DIR)
 NGAY_RONG_DIR = os.path.join(BASE_DIR, "ngay_rong")
-SUPPLEMENT_DIR = os.path.join(BASE_DIR, "supplement_data")
 
 # Tao thu muc neu chua ton tai
-for directory in [INPUT_IMAGES_DIR, RESULTS_DIR, CHAMCONG_DIR, PORTRAIT_DIR, NGAY_RONG_DIR, SUPPLEMENT_DIR]:
+for directory in [INPUT_IMAGES_DIR, RESULTS_DIR, CHAMCONG_DIR, PORTRAIT_DIR, NGAY_RONG_DIR]:
     os.makedirs(directory, exist_ok=True)
-
-# Lazy-loaded PhotoSupplement instance
-_photo_supplement = None
-def get_photo_supplement():
-    global _photo_supplement
-    if _photo_supplement is None:
-        from src.photo_supplement import PhotoSupplement
-        _photo_supplement = PhotoSupplement(SUPPLEMENT_DIR)
-    return _photo_supplement
 
 DEFAULT_PROJECT_NAME = "Chung cư Tân Thuận Đông"
 _identity_registry = None
@@ -242,10 +233,6 @@ app = Flask(__name__,
 app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100MB max upload
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 app.jinja_env.auto_reload = True
-
-from src.supplement_batches import register_batches
-register_batches(app, SUPPLEMENT_DIR, registry_provider=lambda: get_identity_registry(),
-                 matcher_provider=lambda: get_face_matcher())
 
 from src.face_inference import FaceInferenceRunner
 from src.task_manager import TaskManager
@@ -522,10 +509,13 @@ def serve_image(filename):
 
 from src.identity_routes import register_identity_routes
 from src.daily_photo_routes import register_daily_photo_routes
+from src.supplement_evidence import LegacySupplementEvidence
+
+legacy_evidence = LegacySupplementEvidence(Path(BASE_DIR) / "supplement_data", Path(INPUT_IMAGES_DIR))
 register_identity_routes(app, get_identity_registry, lambda: INPUT_IMAGES_DIR)
 register_daily_photo_routes(app, lambda: INPUT_IMAGES_DIR,
                            project_resolver=lambda ref: get_identity_registry().get_project(ref),
-                           evidence_service_provider=lambda: app.extensions['supplement_service'])
+                           evidence_service_provider=lambda: legacy_evidence)
 
 # ==================== API: FACE MATCHER ====================
 
@@ -1459,168 +1449,99 @@ def cancel_task(task_id):
     })
 
 
-@app.route('/api/task/retry/<task_id>', methods=['POST'])
+@app.post('/api/task/incremental/<task_id>')
+def incremental_scan(task_id):
+    return _repeat_scan(task_id, incremental=True)
+
+
+@app.post('/api/task/retry/<task_id>')
 def retry_task(task_id):
-    """Quét lại tác vụ bị gián đoạn, lỗi hoặc đã hủy"""
-    old_task = task_manager.get_task(task_id)
-    if not old_task:
-        return jsonify({'success': False, 'error': 'Task không tồn tại'}), 404
-    if old_task.status not in ('failed', 'cancelled', 'interrupted'):
-        return jsonify({'success': False, 'error': 'Chỉ quét lại tác vụ lỗi, đã hủy hoặc bị gián đoạn'}), 409
+    return _repeat_scan(task_id, incremental=False)
 
-    payload = old_task.payload or {}
-    if not payload:
-        return jsonify({'success': False, 'error': 'Không tìm thấy tham số gốc của tác vụ'}), 400
 
-    folder = payload.get('folder', '')
-    project_name = payload.get('project_name', '')
-    project_id = payload.get('project_id', '')
-    threshold = payload.get('threshold')
-    report_options = payload.get('report_options')
-    input_dir = payload.get('input_dir', '')
-    output_dir = payload.get('output_dir', '')
-    p_dir = payload.get('p_dir', '')
-    i_dir = payload.get('i_dir', '')
-    identity_reg = get_identity_registry()
-    if report_options is not None:
-        try:
-            selected_project = identity_reg.get_project(project_id or project_name)
-        except ValueError as exc:
-            return jsonify({'success': False, 'error': str(exc)}), 400
-        report_options = {**report_options, 'project_name': selected_project['display_name'],
-                          'employee_order': [e['employee_id'] for e in identity_reg.report_order(selected_project['project_id'])],
-                          'paused_employee_ids': identity_reg.paused_employee_ids(selected_project['project_id'])}
-        payload = {**payload, 'report_options': report_options}
+def _repeat_scan(task_id, incremental):
+    """Rebuild reports from current evidence, resuming inference at image granularity."""
+    from src.extraction_project import read_batch_project
+    old = task_manager.get_task(task_id)
+    if not old:
+        return jsonify(success=False, error='Task không tồn tại'), 404
+    allowed = ('completed',) if incremental else ('failed', 'cancelled', 'interrupted')
+    if old.status not in allowed:
+        return jsonify(success=False, error='Trạng thái lượt quét đã thay đổi. Hãy làm mới danh sách.'), 409
+    if old.task_type not in ('excel_face', 'pdf_face') or not old.payload:
+        return jsonify(success=False, error='Không tìm thấy tham số quét gốc'), 400
 
-    if old_task.task_type == 'excel_face':
-        new_tid = f"excel_face_{int(time.time() * 1000)}"
+    payload = dict(old.payload)
+    folder = payload.get('folder')
+    input_dir, output_dir = payload.get('input_dir'), payload.get('output_dir')
+    if not all((folder, input_dir, output_dir, payload.get('project_id'), payload.get('project_name'),
+                payload.get('p_dir'), payload.get('i_dir'))):
+        return jsonify(success=False, error='Thiếu thông tin nguồn. Hãy chọn lại thư mục và dự án.'), 400
+    if incremental and not os.path.isdir(input_dir):
+        return jsonify(success=False, error='Không còn thư mục đã tách của lượt quét này'), 404
+    registry = get_identity_registry()
+    project_id = payload['project_id']
 
-        def _retry_excel_run(task_rec, cancel_check):
-            try:
-                send_log(f"🚀 [Quét lại] Phân tích khuôn mặt thư mục: {folder} (Dự án: {project_name})", "info")
-                matcher = get_face_matcher()
-                from src.excel_face_analyzer import ExcelFaceAnalyzer
-                analyzer = ExcelFaceAnalyzer(
-                    p_dir, i_dir, matcher, accuracy_mode=False,
-                    match_distance_threshold=threshold, log_detail=True,
-                    project_id=project_id, identity_registry=identity_reg
-                )
-                def _log(msg, t='default'):
-                    send_log(msg, t)
-                def _progress(completed, total, name, file_path):
-                    task_manager.update_progress(task_rec.task_id, completed, total, name, file_path)
+    def validate_source():
+        project = registry.get_project(project_id)
+        if not project.get('active', True):
+            raise ValueError('Dự án đã được lưu trữ')
+        assigned = read_batch_project(input_dir).get('project_id')
+        if assigned and assigned != project_id:
+            raise ValueError('Thư mục đã đổi dự án. Hãy tạo lượt quét mới.')
+        if project.get('storage_dir', payload['project_name']) != payload['project_name']:
+            raise ValueError('Thư mục dự án đã thay đổi. Hãy tạo lượt quét mới.')
+        return project
 
-                files = analyzer.analyze_folder(
-                    input_dir, output_dir, log_callback=_log,
-                    progress_callback=_progress, report_options=report_options,
-                    cancel_check=cancel_check,
-                    activity_callback=lambda worker, detail: task_manager.update_activity(task_rec.task_id, worker, detail),
-                )
-                aggregate_path = next(
-                    (path for path in files if os.path.basename(path).startswith('GIAI_TRINH_')),
-                    None,
-                )
-                if aggregate_path:
-                    task_rec.aggregate_report = os.path.basename(aggregate_path)
-                    task_rec.files.append({
-                        'name': os.path.basename(aggregate_path),
-                        'folder': folder,
-                        'is_aggregate': True,
-                    })
-                task_rec.total = len(files)
-                task_rec.progress = len(files)
-                if cancel_check():
-                    send_log(f"⚠️ Đã dừng quét lại thư mục: {folder}", "warning")
-                else:
-                    send_log(f"🎉 Hoàn tất quét lại! Đã xuất {len(files)} file Word", "success")
-            except Exception as e:
-                import traceback
-                task_rec.status = 'failed'
-                task_rec.errors.append(str(e))
-                send_log(f"❌ Lỗi quét lại Excel: {e}", "error")
-                traceback.print_exc()
+    try:
+        project = validate_source()
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    if payload.get('report_options') is not None:
+        payload['report_options'] = {
+            **payload['report_options'], 'project_name': project['display_name'],
+            'employee_order': [e['employee_id'] for e in registry.report_order(project_id)],
+            'paused_employee_ids': registry.paused_employee_ids(project_id)}
+    excel = old.task_type == 'excel_face'
+    label = 'Quét bổ sung' if incremental else 'Tiếp tục quét'
 
-        new_task = task_manager.submit_task(
-            task_type='excel_face',
-            target_folder=folder,
-            project_name=project_name,
-            execute_fn=_retry_excel_run,
-            payload=payload,
-            task_id=new_tid,
-        )
-        excel_face_tasks[new_tid] = new_task
-        return jsonify({
-            'success': True,
-            'task_id': new_tid,
-            'status': new_task.status,
-            'message': f'Đã xếp hàng quét lại cho {folder}'
-        })
+    def run(task, cancel_check):
+        validate_source()
+        if excel:
+            from src.excel_face_analyzer import ExcelFaceAnalyzer as Analyzer
+        else:
+            from src.pdf_face_analyzer import PDFFaceAnalyzer as Analyzer
+        matcher = get_face_matcher()
+        if matcher is None:
+            raise RuntimeError('Bộ nhận diện chưa sẵn sàng')
+        send_log(f'{label} · {folder} · Dùng lại kết quả AI của ảnh không đổi', 'info')
+        analyzer = Analyzer(
+            payload['p_dir'], payload['i_dir'], matcher, accuracy_mode=False,
+            match_distance_threshold=payload.get('threshold'), log_detail=True,
+            project_id=project_id, identity_registry=registry)
+        files = analyzer.analyze_folder(
+            input_dir, output_dir, log_callback=send_log,
+            progress_callback=lambda *args: task_manager.update_progress(task.task_id, *args),
+            report_options=payload.get('report_options'), cancel_check=cancel_check,
+            activity_callback=lambda worker, detail: task_manager.update_activity(task.task_id, worker, detail))
+        for path in files:
+            if os.path.basename(path).startswith('GIAI_TRINH_'):
+                task.aggregate_report = os.path.basename(path)
+                task.files.append({'name': task.aggregate_report, 'folder': folder, 'is_aggregate': True})
+                break
+        if not cancel_check():
+            send_log(f'Hoàn tất quét · {len(files)} file Word', 'success')
 
-    elif old_task.task_type == 'pdf_face':
-        new_tid = f"pdf_face_{int(time.time() * 1000)}"
-
-        def _retry_pdf_run(task_rec, cancel_check):
-            try:
-                send_log(f"🚀 [Quét lại] Phân tích khuôn mặt PDF: {folder} (Dự án: {project_name})", "info")
-                matcher = get_face_matcher()
-                from src.pdf_face_analyzer import PDFFaceAnalyzer
-                analyzer = PDFFaceAnalyzer(
-                    p_dir, i_dir, matcher, accuracy_mode=False,
-                    match_distance_threshold=threshold, log_detail=True,
-                    project_id=project_id, identity_registry=identity_reg
-                )
-                def _log(msg, t='default'):
-                    send_log(msg, t)
-                def _progress(completed, total, name, file_path):
-                    task_manager.update_progress(task_rec.task_id, completed, total, name, file_path)
-
-                files = analyzer.analyze_folder(
-                    input_dir, output_dir, log_callback=_log,
-                    progress_callback=_progress, report_options=report_options,
-                    cancel_check=cancel_check,
-                    activity_callback=lambda worker, detail: task_manager.update_activity(task_rec.task_id, worker, detail),
-                )
-                aggregate_path = next(
-                    (path for path in files if os.path.basename(path).startswith('GIAI_TRINH_')),
-                    None,
-                )
-                if aggregate_path:
-                    task_rec.aggregate_report = os.path.basename(aggregate_path)
-                    task_rec.files.append({
-                        'name': os.path.basename(aggregate_path),
-                        'folder': folder,
-                        'is_aggregate': True,
-                    })
-                task_rec.total = len(files)
-                task_rec.progress = len(files)
-                if cancel_check():
-                    send_log(f"⚠️ Đã dừng quét lại PDF: {folder}", "warning")
-                else:
-                    send_log(f"🎉 Hoàn tất quét lại! Đã xuất {len(files)} file Word", "success")
-            except Exception as e:
-                import traceback
-                task_rec.status = 'failed'
-                task_rec.errors.append(str(e))
-                send_log(f"❌ Lỗi quét lại PDF: {e}", "error")
-                traceback.print_exc()
-
-        new_task = task_manager.submit_task(
-            task_type='pdf_face',
-            target_folder=folder,
-            project_name=project_name,
-            execute_fn=_retry_pdf_run,
-            payload=payload,
-            task_id=new_tid,
-        )
-        pdf_face_tasks[new_tid] = new_task
-        return jsonify({
-            'success': True,
-            'task_id': new_tid,
-            'status': new_task.status,
-            'message': f'Đã xếp hàng quét lại cho {folder}'
-        })
-
-    return jsonify({'success': False, 'error': f'Không hỗ trợ retry cho {old_task.task_type}'}), 400
+    try:
+        task = task_manager.submit_task(
+            task_type=old.task_type, target_folder=folder, project_name=payload['project_name'],
+            execute_fn=run, payload=payload, task_id=f"{old.task_type}_{time.time_ns()}",
+            reject_duplicate=True)
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    (excel_face_tasks if excel else pdf_face_tasks)[task.task_id] = task
+    return jsonify(success=True, task_id=task.task_id, status=task.status,
+                   message=f'Đã xếp hàng · {label.lower()} cho {folder}')
 
 
 @app.route('/api/tasks/recent')
@@ -1659,7 +1580,15 @@ def configure_scan_ai():
 def api_clear_face_cache():
     """Xóa toàn bộ bộ nhớ đệm vector khuôn mặt"""
     from src.face_matcher import clear_face_cache
+    if task_manager.scan_snapshot(limit=1)['active']:
+        return jsonify(success=False, error='Hãy đợi lượt quét kết thúc trước khi xóa bộ đệm.'), 409
     success = clear_face_cache()
+    if success and face_inference_runner.checkpoints:
+        import sqlite3
+        try:
+            face_inference_runner.checkpoints.clear()
+        except (OSError, sqlite3.Error):
+            success = False
     if success:
         send_log("🧹 Đã làm mới toàn bộ bộ nhớ đệm vector khuôn mặt", "success")
         return jsonify({'success': True, 'message': 'Đã xóa toàn bộ cache khuôn mặt'})
@@ -1693,49 +1622,81 @@ def excel_face_files():
     return jsonify({'success': True, 'folders': folders, 'output_dir': EXCEL_FACE_OUTPUT_DIR})
 
 
+def _aggregate_report_sources():
+    return {
+        'Excel': (EXCEL_FACE_OUTPUT_DIR, 'excel_face_download'),
+        'PDF': (PDF_FACE_OUTPUT_DIR, 'pdf_face_download'),
+    }
+
+
+def _is_aggregate_report(filename):
+    return filename.upper().startswith('GIAI_TRINH_') and filename.lower().endswith('.docx')
+
+
 @app.route('/api/aggregate-reports')
 def aggregate_reports():
     """Liệt kê file giải trình tổng hợp từ cả luồng quét Excel và PDF."""
     files = []
-    sources = (
-        ('Excel', EXCEL_FACE_OUTPUT_DIR, 'excel_face_download'),
-        ('PDF', PDF_FACE_OUTPUT_DIR, 'pdf_face_download'),
-    )
-    for source, base_dir, download_endpoint in sources:
-        if not os.path.isdir(base_dir):
+    for source, (base_dir, download_endpoint) in _aggregate_report_sources().items():
+        root = Path(base_dir).resolve()
+        if not root.is_dir():
             continue
-        for folder in os.listdir(base_dir):
-            folder_path = os.path.join(base_dir, folder)
-            if not os.path.isdir(folder_path):
+        for folder_path in root.iterdir():
+            if not folder_path.is_dir() or folder_path.resolve() != folder_path:
                 continue
-            for filename in os.listdir(folder_path):
-                if not (
-                    filename.upper().startswith('GIAI_TRINH_')
-                    and filename.lower().endswith('.docx')
-                ):
+            for file_path in folder_path.iterdir():
+                filename = file_path.name
+                if not _is_aggregate_report(filename) or file_path.is_symlink():
                     continue
-                file_path = os.path.join(folder_path, filename)
-                if not os.path.isfile(file_path):
+                try:
+                    if not file_path.is_file():
+                        continue
+                    stat = file_path.stat()
+                except FileNotFoundError:
                     continue
-                modified_timestamp = os.path.getmtime(file_path)
                 files.append({
                     'name': filename,
                     'source': source,
-                    'folder': folder,
-                    'size': os.path.getsize(file_path),
-                    'modified': datetime.fromtimestamp(modified_timestamp).isoformat(),
+                    'folder': folder_path.name,
+                    'size': stat.st_size,
+                    'modified': datetime.fromtimestamp(stat.st_mtime).isoformat(),
                     'download_url': url_for(
                         download_endpoint,
-                        folder=folder,
+                        folder=folder_path.name,
                         filename=filename,
                     ),
-                    '_modified_timestamp': modified_timestamp,
+                    '_modified_timestamp': stat.st_mtime,
                 })
 
     files.sort(key=lambda item: item['_modified_timestamp'], reverse=True)
     for item in files:
         item.pop('_modified_timestamp', None)
     return jsonify({'success': True, 'files': files, 'count': len(files)})
+
+
+@app.post('/api/aggregate-reports/delete')
+def delete_aggregate_report():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error='Thông tin báo cáo không hợp lệ'), 400
+    source, folder, filename = (data.get(key) for key in ('source', 'folder', 'filename'))
+    if not all(isinstance(value, str) and value for value in (source, folder, filename)):
+        return jsonify(success=False, error='Thông tin báo cáo không hợp lệ'), 400
+    sources = _aggregate_report_sources()
+    if (source not in sources or not _is_aggregate_report(filename) or folder in ('.', '..')
+            or any(re.search(r'[<>:"/\\|?*\x00-\x1f]', part) for part in (folder, filename))):
+        return jsonify(success=False, error='Thông tin báo cáo không hợp lệ'), 400
+    root = Path(sources[source][0]).resolve()
+    target = root / folder / filename
+    try:
+        if target.parent.resolve() != root / folder or target.is_symlink():
+            return jsonify(success=False, error='Đường dẫn báo cáo không hợp lệ'), 400
+        target.unlink()
+    except FileNotFoundError:
+        return jsonify(success=False, error='File báo cáo không còn tồn tại'), 404
+    except OSError:
+        return jsonify(success=False, error='Không thể xóa file báo cáo'), 409
+    return jsonify(success=True)
 
 
 @app.route('/api/excel/face/download/<folder>/<filename>')
@@ -2217,183 +2178,6 @@ def open_system_folder():
             subprocess.Popen(['xdg-open', folder])
         return jsonify({'success': True, 'path': folder})
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-# ==================== BỔ SUNG ẢNH CHẤM CÔNG ====================
-
-@app.route('/api/supplement/records', methods=['GET'])
-def supplement_get_records():
-    """Lấy danh sách tất cả records bổ sung ảnh"""
-    try:
-        ps = get_photo_supplement()
-        status_filter = request.args.get('status', '')
-        if status_filter:
-            records = ps.get_records_by_status(status_filter)
-        else:
-            records = ps.get_all_records()
-        return jsonify({'success': True, 'records': records})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/upload', methods=['POST'])
-def supplement_upload():
-    """Upload ảnh chụp bù và tạo record mới"""
-    try:
-        if 'photo' not in request.files:
-            return jsonify({'success': False, 'error': 'Không có file ảnh'}), 400
-        
-        file = request.files['photo']
-        if not file.filename:
-            return jsonify({'success': False, 'error': 'File rỗng'}), 400
-        
-        employee_name = request.form.get('employee_name', '').strip()
-        target_date = request.form.get('target_date', '').strip()
-        target_time = request.form.get('target_time', '').strip()
-        
-        if not employee_name or not target_date or not target_time:
-            return jsonify({'success': False, 'error': 'Thiếu thông tin: tên nhân viên, ngày, giờ'}), 400
-        
-        # Validate date format
-        try:
-            datetime.strptime(target_date, '%Y-%m-%d')
-        except ValueError:
-            return jsonify({'success': False, 'error': 'Định dạng ngày không hợp lệ (cần YYYY-MM-DD)'}), 400
-        
-        # Validate time format  
-        if not re.match(r'^\d{2}:\d{2}(:\d{2})?$', target_time):
-            return jsonify({'success': False, 'error': 'Định dạng giờ không hợp lệ (cần HH:MM hoặc HH:MM:SS)'}), 400
-        if len(target_time) == 5:
-            target_time += ':00'
-        
-        # Lưu file tạm
-        ext = os.path.splitext(file.filename)[1].lower() or '.jpg'
-        temp_path = os.path.join(SUPPLEMENT_DIR, f"temp_upload{ext}")
-        file.save(temp_path)
-        
-        # Tạo record
-        ps = get_photo_supplement()
-        record = ps.upload_photo(
-            temp_path, employee_name, target_date, target_time,
-            watermark_style=request.form.get('watermark_style', 'timestamp_camera'),
-            watermark_position=request.form.get('watermark_position', 'bottom-left'),
-            location_name=request.form.get('location_name', ''),
-            gps_coords=request.form.get('gps_coords', ''),
-            remove_old_watermark=request.form.get('remove_old_watermark', 'true').lower() == 'true',
-            modify_exif=request.form.get('modify_exif', 'true').lower() == 'true',
-        )
-        
-        # Xóa file tạm
-        try:
-            os.remove(temp_path)
-        except Exception:
-            pass
-        
-        return jsonify({'success': True, 'record': record.to_dict()})
-    except Exception as e:
-        logging.error(f"Supplement upload error: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/process', methods=['POST'])
-def supplement_process():
-    """Xử lý ảnh: xóa watermark cũ + tạo watermark mới + sửa EXIF"""
-    try:
-        data = request.json or {}
-        record_id = data.get('record_id', '')
-        record_ids = data.get('record_ids', [])
-        
-        ps = get_photo_supplement()
-        
-        if record_id:
-            result = ps.process_record(record_id)
-            return jsonify({'success': True, 'record': result.to_dict()})
-        elif record_ids:
-            results = ps.batch_process(record_ids)
-            return jsonify({'success': True, 'records': [r.to_dict() for r in results]})
-        else:
-            # Xử lý tất cả pending
-            results = ps.batch_process()
-            return jsonify({'success': True, 'records': [r.to_dict() for r in results]})
-    except Exception as e:
-        logging.error(f"Supplement process error: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/download/<record_id>')
-def supplement_download(record_id):
-    """Tải ảnh đã xử lý"""
-    try:
-        ps = get_photo_supplement()
-        record = ps.get_record(record_id)
-        if not record or not record.processed_path:
-            return jsonify({'success': False, 'error': 'Record không tồn tại hoặc chưa xử lý'}), 404
-        
-        if not os.path.exists(record.processed_path):
-            return jsonify({'success': False, 'error': 'File không tồn tại'}), 404
-        
-        return send_file(
-            record.processed_path,
-            as_attachment=True,
-            download_name=os.path.basename(record.processed_path)
-        )
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/preview/<record_id>')
-def supplement_preview(record_id):
-    """Xem preview ảnh (gốc hoặc đã xử lý)"""
-    try:
-        ps = get_photo_supplement()
-        preview_path = ps.get_preview(record_id)
-        if not preview_path or not os.path.exists(preview_path):
-            return jsonify({'success': False, 'error': 'Không có ảnh preview'}), 404
-        
-        return send_file(preview_path, mimetype='image/jpeg')
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/validate/<record_id>')
-def supplement_validate(record_id):
-    """Kiểm tra chất lượng ảnh đã xử lý"""
-    try:
-        ps = get_photo_supplement()
-        result = ps.validate_result(record_id)
-        return jsonify({'success': True, 'validation': result})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/delete', methods=['POST'])
-def supplement_delete():
-    """Xóa record và files liên quan"""
-    try:
-        data = request.json or {}
-        record_id = data.get('record_id', '')
-        if not record_id:
-            return jsonify({'success': False, 'error': 'Thiếu record_id'}), 400
-        
-        ps = get_photo_supplement()
-        success = ps.delete_record(record_id)
-        return jsonify({'success': success})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/supplement/missing')
-def supplement_missing_days():
-    """Lấy danh sách ngày thiếu ảnh từ attendance processor"""
-    try:
-        from src.attendance_processor import AttendanceProcessor
-        processor = AttendanceProcessor(CHAMCONG_DIR)
-        processor.scan_all_files()
-        missing = processor.get_missing_records()
-        return jsonify({'success': True, 'missing': missing})
-    except Exception as e:
-        logging.error(f"Supplement missing days error: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
 
 

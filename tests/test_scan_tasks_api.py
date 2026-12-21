@@ -110,3 +110,56 @@ def test_retry_preserves_parameters_and_new_scan_can_be_cancelled(scan_client, m
     finally:
         release.set()
         manager._task_queue.join()
+
+
+@pytest.mark.parametrize("kind", ["excel_face", "pdf_face"])
+def test_incremental_updates_results_without_duplicate_tasks(scan_client, tmp_path, monkeypatch, kind):
+    import src.app as module
+    import src.excel_face_analyzer as excel
+    import src.pdf_face_analyzer as pdf
+    client, manager = scan_client
+    project = dict(display_name="Site", storage_dir="Site", project_id="p", active=True)
+    registry = SimpleNamespace(get_project=lambda _: project, paused_employee_ids=lambda _: [],
+                               report_order=lambda _: [])
+    monkeypatch.setattr(module, "get_identity_registry", lambda: registry)
+    monkeypatch.setattr(module, "get_face_matcher", lambda: object())
+    source = tmp_path / "month"
+    source.mkdir()
+    payload = dict(project_id="p", project_name="Site", folder="month", input_dir=str(source),
+                   output_dir=str(tmp_path / "result"), report_options={"project_name": "old"},
+                   p_dir="portraits", i_dir="camera")
+    old = TaskRecord("previous", kind, status="completed", payload=payload)
+    manager._tasks[old.task_id] = old
+    manager._save_task_to_db(old)
+    started, release = threading.Event(), threading.Event()
+
+    class Analyzer:
+        def __init__(self, *args, **kwargs):
+            assert kwargs["project_id"] == "p"
+
+        def analyze_folder(self, folder, output, **kwargs):
+            assert folder == str(source)
+            assert kwargs["report_options"]["project_name"] == "Site"
+            started.set()
+            release.wait(5)
+            kwargs["progress_callback"](1, 1, "Employee", "person.docx")
+            return ["person.docx", "GIAI_TRINH_09.docx"]
+
+    monkeypatch.setattr(excel, "ExcelFaceAnalyzer", Analyzer)
+    monkeypatch.setattr(pdf, "PDFFaceAnalyzer", Analyzer)
+    url = "/api/task/incremental/previous"
+    try:
+        response = client.post(url)
+        assert response.status_code == 200
+        assert started.wait(3)
+        assert client.post(url).status_code == 409
+        assert client.post("/api/cache/face/clear").status_code == 409
+    finally:
+        release.set()
+        manager._task_queue.join()
+    new = manager.get_task(response.json["task_id"])
+    assert new.status == "completed" and new.progress == new.total == 1
+    assert new.aggregate_report == "GIAI_TRINH_09.docx"
+    assert old.payload == payload
+    project["active"] = False
+    assert client.post(url).status_code == 400

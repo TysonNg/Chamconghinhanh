@@ -60,6 +60,10 @@ vm.runInContext(source, context);
     assert.match(context.scanTaskRow({task_id: 'b', status: 'queued', ahead_count: 1}), /Hủy chờ/);
     assert.match(context.scanTaskRow({task_id: 'b', status: 'failed'}), /Quét lại/);
     assert(!context.scanTaskRow({task_id: 'b', status: 'cancelling'}).includes('data-scan-action'));
+    assert.match(context.scanTaskRow({task_id:'x', status:'interrupted'}), /Tiếp tục/);
+    assert.match(context.scanTaskRow({task_id:'x', status:'completed', payload:{project_id:'p'}}), /Quét bổ sung/);
+    await context.manageScanTask('incremental', 'x');
+    assert.equal(posted, '/api/task/incremental/x');
     await context.manageScanTask('cancel', 'a/b');
     assert.equal(posted, '/api/task/cancel/a%2Fb');
     response = {success: false, error: 'offline'};
@@ -95,11 +99,14 @@ vm.runInContext(source, context);
     elements['scan-ai-save'] = {};
     elements['scan-ai-hardware'] = {};
     elements['scan-ai-state'] = {};
-    const config = {hardware_max:2, max_workers:2, mode:'auto', pending_mode:null,
+    elements['scan-ai-reuse'] = {};
+    const config = {devices:['GPU','CPU'], checkpoints:{computed:4,reused:12}, hardware_max:2, max_workers:2, mode:'auto', pending_mode:null,
         cpu_count:4, total_ram_gb:7.9, available_ram_gb:1.4, threads_per_worker:1,
         active:1, waiting:2, memory_waiting:1};
     context.renderScanAIConfig(config);
     assert.match(elements['scan-ai-mode'].innerHTML,/tối đa 2 AI/);
+    assert.match(elements['scan-ai-hardware'].textContent, /GPU.*CPU/);
+    assert.match(elements['scan-ai-reuse'].textContent, /4 ảnh.*12 lượt/);
     assert.match(elements['scan-ai-state'].textContent,/1\/2/);
     assert.match(elements['scan-ai-state'].textContent,/chờ đủ RAM/);
     elements['scan-ai-mode'].value='1';

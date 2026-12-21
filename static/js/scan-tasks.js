@@ -82,7 +82,15 @@ function renderScanAIConfig(config) {
         select.dataset.config = signature;
     }
     document.getElementById('scan-ai-save').disabled = scanAIConfigSaving;
+    const devices = config.devices || [];
+    const cache = config.checkpoints;
+    const detail = document.getElementById('scan-ai-reuse');
+    if (detail) {
+        detail.textContent = cache ? `Từ khi mở phần mềm · AI xử lý mới ${cache.computed} ảnh · Dùng lại ${cache.reused} lượt` +
+            (cache.storage_error ? ' · Lỗi bộ đệm trên đĩa. Một số ảnh có thể cần quét lại.' : '') : '';
+    }
     document.getElementById('scan-ai-hardware').textContent =
+        (devices.length ? `Thiết bị AI · ${devices.join(' + ')} · ` : '') +
         `${config.cpu_count} nhân CPU · RAM ${config.total_ram_gb ?? 'chưa rõ'} GB (trống ${config.available_ram_gb ?? 'chưa rõ'} GB) · ${config.threads_per_worker} luồng CPU cho mỗi AI`;
     document.getElementById('scan-ai-state').textContent =
         `AI đang xử lý: ${config.active}/${config.max_workers} · Đang chờ: ${config.waiting}` +
@@ -157,7 +165,10 @@ function scanTaskRow(task) {
     if (['running', 'queued'].includes(task.status)) {
         action = `<button class="btn btn-secondary btn-sm" data-scan-action="cancel" data-task-id="${id}">${task.status === 'queued' ? 'Hủy chờ' : 'Dừng quét'}</button>`;
     } else if (['failed', 'cancelled', 'interrupted'].includes(task.status)) {
-        action = `<button class="btn btn-primary btn-sm" data-scan-action="retry" data-task-id="${id}">Quét lại</button>`;
+        const label = task.status === 'failed' ? 'Quét lại' : 'Tiếp tục';
+        action = `<button class="btn btn-primary btn-sm" data-scan-action="retry" data-task-id="${id}" title="Dùng lại kết quả AI đã lưu và tạo lại báo cáo">${label}</button>`;
+    } else if (task.status === 'completed' && task.payload?.project_id) {
+        action = `<button class="btn btn-secondary btn-sm" data-scan-action="incremental" data-task-id="${id}" title="Chỉ nhận diện ảnh mới hoặc thay đổi và cập nhật báo cáo">Quét bổ sung</button>`;
     } else if (task.status === 'cancelling') {
         action = 'Chờ dừng sau bước hiện tại';
     }
@@ -183,7 +194,8 @@ async function refreshScanTasks() {
     scanTasksLoading = true;
     const error = document.getElementById('scan-task-error');
     try {
-        const result = await apiGet('/api/tasks/scans');
+        const initial = document.getElementById('scan-task-active').querySelector?.('[data-initial-load]');
+        const result = await apiGet('/api/tasks/scans', initial ? 'scan-task-active' : undefined);
         if (!result.success) throw new Error(result.error || 'Không tải được trạng thái quét');
         globalThis.scanLogMonitor?.observe(result);
         renderScanAIConfig(result.inference);
@@ -216,7 +228,7 @@ async function refreshScanTasks() {
 }
 
 async function manageScanTask(action, taskId) {
-    if (!['cancel', 'retry'].includes(action) || scanTaskActions.has(taskId)) return;
+    if (!['cancel', 'retry', 'incremental'].includes(action) || scanTaskActions.has(taskId)) return;
     scanTaskActions.add(taskId);
     document.querySelectorAll('[data-scan-action]').forEach(btn => {
         if (btn.dataset.taskId === taskId) btn.disabled = true;
@@ -224,7 +236,7 @@ async function manageScanTask(action, taskId) {
     try {
         const result = await apiPost(`/api/task/${action}/${encodeURIComponent(taskId)}`);
         if (!result.success) throw new Error(result.error || 'Không thực hiện được thao tác');
-        showToast(action === 'retry' ? 'Đã tạo lượt quét lại. Xem ở danh sách đang xử lý.' :
+        showToast(action !== 'cancel' ? (result.message || 'Đã xếp hàng quét.') :
             (result.status === 'cancelled' ? 'Đã hủy lượt chờ.' : 'Đã yêu cầu dừng. Đang chờ bước hiện tại kết thúc.'), 'info');
     } catch (err) {
         showToast(err.message, 'error');

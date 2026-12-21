@@ -359,10 +359,10 @@ class PDFFaceAnalyzer:
             identity_registry=self.identity_registry
         )
 
-        # Tự động tính số luồng tối ưu (50% - 75% CPU)
-        cpu_cores = os.cpu_count() or 4
-        workers = max(2, min(6, int(cpu_cores * 0.75)),
-                      getattr(getattr(self.matcher, 'inference_runner', None), 'hardware_max', 1))
+        cpu_cores = os.cpu_count() or 1
+        runner = getattr(self.matcher, 'inference_runner', None)
+        budget = runner.report_workers() if hasattr(runner, 'report_workers') else max(1, min(6, cpu_cores - 1))
+        workers = min(total_persons, budget)
         if log_callback:
             log_callback(f"🚀 Kích hoạt quét song song đa luồng ({workers} workers / {cpu_cores} nhân CPU)", "info")
 

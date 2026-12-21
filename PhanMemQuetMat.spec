@@ -55,7 +55,6 @@ a = Analysis(
         'src.aggregate_report_exporter',
         'src.excel_splitter', 'src.excel_face_analyzer', 'src.excel_list_word_exporter',
         'src.pdf_face_analyzer', 'src.zalo_service_manager',
-        'src.watermark_engine', 'src.photo_supplement',
     ],
     hookspath=[],
     hooksconfig={},

@@ -245,6 +245,7 @@ class TaskManager:
         execute_fn: Callable[[TaskRecord, Callable[[], bool]], None],
         payload: Optional[Dict] = None,
         task_id: Optional[str] = None,
+        reject_duplicate: bool = False,
     ) -> TaskRecord:
         """Đăng ký tác vụ mới vào hàng đợi"""
         tid = task_id or str(uuid.uuid4())[:8]
@@ -258,6 +259,12 @@ class TaskManager:
         )
 
         with self._lock:
+            if reject_duplicate and any(
+                t.status in ("queued", "running", "cancelling")
+                and t.task_type == task_type and t.target_folder == target_folder
+                for t in self._tasks.values()
+            ):
+                raise ValueError("Thư mục này đang quét hoặc đang chờ quét")
             self._tasks[tid] = task
             self._callbacks[tid] = execute_fn
             self._save_task_to_db(task)

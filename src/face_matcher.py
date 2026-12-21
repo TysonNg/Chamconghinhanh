@@ -52,7 +52,7 @@ def _get_cache_file():
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if getattr(sys, 'frozen', False):
             base_dir = os.path.dirname(sys.executable)
-        cache_dir = os.path.join(base_dir, ".cache")
+        cache_dir = os.path.join(os.environ.get("ATTENDANCE_DATA_DIR") or base_dir, ".cache")
         os.makedirs(cache_dir, exist_ok=True)
         _CACHE_FILE = os.path.join(cache_dir, "face_embeddings.pkl")
     return _CACHE_FILE
@@ -66,7 +66,7 @@ def _get_cache_db_file():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if getattr(sys, 'frozen', False):
         base_dir = os.path.dirname(sys.executable)
-    cache_dir = os.path.join(base_dir, ".cache")
+    cache_dir = os.path.join(os.environ.get("ATTENDANCE_DATA_DIR") or base_dir, ".cache")
     os.makedirs(cache_dir, exist_ok=True)
     return os.path.join(cache_dir, "face_embeddings.sqlite3")
 
@@ -404,6 +404,7 @@ class FaceMatcher:
         self._photo_embedding_cache = {}
         self.log_callback = log_callback
         self.inference_runner = inference_runner
+        self.checkpoints = getattr(inference_runner, "checkpoints", None)
         self._scan_portraits()
 
     def _log(self, message: str, log_type: str = "default"):
@@ -489,10 +490,17 @@ class FaceMatcher:
             raise ValueError("Face detection cannot be skipped")
         with open(image_path, "rb") as image_file:
             content = image_file.read()
+        if self.checkpoints is not None:
+            return self.checkpoints.get(
+                image_path, content, self.model_name, self.detector_backend,
+                lambda: self._infer_snapshot(image_path, content))
         key = (hashlib.sha256(content).hexdigest(), self.model_name,
                self.detector_backend, True, 'face-quality-v2')
-        if key in self._photo_embedding_cache:
-            return self._photo_embedding_cache[key]
+        if key not in self._photo_embedding_cache:
+            self._photo_embedding_cache[key] = self._infer_snapshot(image_path, content)
+        return self._photo_embedding_cache[key]
+
+    def _infer_snapshot(self, image_path, content):
         deepface = self.inference_runner or get_deepface()
         if deepface is None:
             raise RuntimeError("DeepFace is unavailable")
@@ -503,7 +511,8 @@ class FaceMatcher:
             try:
                 representations = deepface.represent(
                     img_path=snapshot, model_name=self.model_name,
-                    detector_backend=self.detector_backend, enforce_detection=True)
+                    detector_backend=self.detector_backend, enforce_detection=True,
+                    **({"cache_result": False} if self.checkpoints is not None else {}))
             except Exception as exc:
                 # Detection already loads this module; avoid importing heavy DeepFace here.
                 exceptions = sys.modules.get("deepface.modules.exceptions")
@@ -520,7 +529,6 @@ class FaceMatcher:
                     not np.all(np.isfinite(vector)) or np.linalg.norm(vector) == 0):
                 raise ValueError("Invalid detected face embedding")
             embeddings.append(vector)
-        self._photo_embedding_cache[key] = embeddings
         return embeddings
 
     def match_employee_in_photo(
@@ -665,6 +673,9 @@ class FaceMatcher:
         try:
             if self.detector_backend.lower() == 'skip':
                 return None
+            if self.checkpoints is not None:
+                faces = self._get_detected_embeddings(image_path)
+                return faces[0] if len(faces) == 1 else None
             stat = os.stat(image_path)
             with open(image_path, 'rb') as source:
                 content_hash = hashlib.sha256(source.read()).hexdigest()
@@ -724,7 +735,8 @@ class FaceMatcher:
 
     def save_cache(self):
         """Lưu toàn bộ cache xuống đĩa"""
-        save_disk_cache(force=True)
+        if self.checkpoints is None:
+            save_disk_cache(force=True)
 
     def _get_default_threshold(self) -> float:
         if self.distance_metric == "cosine":

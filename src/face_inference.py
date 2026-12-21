@@ -45,9 +45,14 @@ class FaceInferenceError(RuntimeError):
     pass
 
 
-def _worker(connection, threads=None):
+def _worker(connection, threads=None, allow_gpu=True):
     # These must be set before importing TensorFlow/DeepFace in this process.
     threads = str(threads or max(1, min(2, (os.cpu_count() or 2) - 1)))
+    # One process owns the accelerator. Other processes never allocate VRAM.
+    if not allow_gpu:
+        os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+    else:
+        os.environ.setdefault('TF_FORCE_GPU_ALLOW_GROWTH', 'true')
     os.environ['TF_NUM_INTRAOP_THREADS'] = threads
     os.environ['TF_NUM_INTEROP_THREADS'] = '1'
     os.environ['OMP_NUM_THREADS'] = threads
@@ -64,7 +69,9 @@ def _worker(connection, threads=None):
             stream.reconfigure(encoding='utf-8', errors='replace')
     try:
         from deepface import DeepFace
-        connection.send(('ready', None))
+        import tensorflow as tf
+        gpus = tf.config.list_physical_devices('GPU') if allow_gpu else []
+        connection.send(('ready', 'GPU' if gpus else 'CPU'))
         while True:
             request = connection.recv()
             if request is None:
@@ -91,15 +98,16 @@ def _worker(connection, threads=None):
 
 
 class _InferenceWorker:
-    def __init__(self, timeout=120, worker_target=_worker, startup_timeout=300, threads=1):
+    def __init__(self, timeout=120, worker_target=_worker, startup_timeout=300, threads=1, allow_gpu=True):
         self.timeout = timeout
         self.startup_timeout = startup_timeout
         self._worker_target = worker_target
         self._lock = threading.Lock()
         self._process = None
         self._connection = None
-        self._cache = OrderedDict()
         self.threads = threads
+        self.allow_gpu = allow_gpu
+        self.device = None
         self.warmed = False
 
     def _start(self):
@@ -110,7 +118,7 @@ class _InferenceWorker:
             raise FaceInferenceError('Bộ nhận diện cũ đang dừng; vui lòng thử lại sau')
         context = multiprocessing.get_context('spawn')
         parent, child = context.Pipe()
-        args = (child, self.threads) if self._worker_target is _worker else (child,)
+        args = (child, self.threads, self.allow_gpu) if self._worker_target is _worker else (child,)
         process = context.Process(target=self._worker_target, args=args, daemon=True)
         try:
             process.start()
@@ -131,6 +139,7 @@ class _InferenceWorker:
         status, value = parent.recv()
         if status != 'ready':
             raise FaceInferenceError(f'Không khởi tạo được bộ nhận diện: {value}')
+        self.device = value or 'CPU'
 
     def close(self):
         if self._connection is not None:
@@ -147,6 +156,7 @@ class _InferenceWorker:
                 self._process.close()
                 self._process = None
         self.warmed = False
+        self.device = None
 
     def represent(self, **request):
         report_scan_activity('Đang chờ bộ nhận diện')
@@ -154,12 +164,6 @@ class _InferenceWorker:
             check_scan_cancelled()
         try:
             check_scan_cancelled()
-            image_path = request.get('img_path')
-            stat = os.stat(image_path) if isinstance(image_path, str) else None
-            key = (tuple(sorted(request.items())), stat.st_size, stat.st_mtime_ns) if stat else None
-            if key is not None and key in self._cache:
-                self._cache.move_to_end(key)
-                return self._cache[key]
             self._start()
             report_scan_activity('Đang nhận diện ảnh')
             deadline = time.monotonic() + self.timeout
@@ -176,10 +180,6 @@ class _InferenceWorker:
                 raise FaceInferenceError(f'Không khởi tạo được bộ nhận diện: {value}')
             if status == 'error':
                 raise ValueError(value)
-            if key is not None:
-                self._cache[key] = value
-                if len(self._cache) > 256:
-                    self._cache.popitem(last=False)
             return value
         except (ScanCancelled, FaceInferenceError):
             self.close()
@@ -233,6 +233,10 @@ class FaceInferenceRunner:
         self.timeout, self.startup_timeout = timeout, startup_timeout
         self._worker_target = worker_target
         self._hardware_provider = hardware_provider
+        self.checkpoints = None
+        if base_dir:
+            from src.scan_checkpoints import ScanCheckpoints
+            self.checkpoints = ScanCheckpoints(base_dir)
         self._hardware = hardware_provider()
         self.hardware_max = hardware_limit(self._hardware)
         self._condition = threading.Condition(threading.RLock())
@@ -250,7 +254,7 @@ class FaceInferenceRunner:
                 pass
         self.mode = mode
         self.max_workers = self.hardware_max if mode == 'auto' else mode
-        self._threads = max(1, min(2, self._hardware['cpu_count'] // self.max_workers))
+        self._threads = self._thread_budget(self.max_workers)
         atexit.register(self.close)
 
     @property
@@ -286,8 +290,19 @@ class FaceInferenceRunner:
             self._condition.notify_all()
         return self.status()
 
+    def _thread_budget(self, workers):
+        # Leave one logical CPU for report generation and the web interface.
+        return max(1, min(2, (self._hardware['cpu_count'] - 1) // workers))
+
+    def report_workers(self):
+        # Bound simultaneous Word documents and decoded pictures as well as AI.
+        available = self._hardware_provider().get('available_ram')
+        if available is not None and available < ESTIMATED_WORKER_RAM:
+            return 1
+        return max(1, min(self.max_workers + 1, self._hardware['cpu_count'] - 1, 8))
+
     def _apply(self, mode, desired):
-        threads = max(1, min(2, self._hardware['cpu_count'] // desired))
+        threads = self._thread_budget(desired)
         for index, worker in enumerate(self._workers):
             if index >= desired or worker.threads != threads:
                 worker.close()
@@ -298,7 +313,9 @@ class FaceInferenceRunner:
     def status(self):
         hardware = self._hardware_provider()
         with self._condition:
-            return {'mode': self.mode, 'max_workers': self.max_workers, 'hardware_max': self.hardware_max,
+            return {'devices': [w.device for w in self._workers if w.device],
+                    'checkpoints': self.checkpoints.status() if self.checkpoints else None,
+                    'mode': self.mode, 'max_workers': self.max_workers, 'hardware_max': self.hardware_max,
                     'active': len(self._busy), 'waiting': self._waiting, 'memory_waiting': self._memory_waiting,
                     'threads_per_worker': self._threads, 'cpu_count': hardware['cpu_count'],
                     'total_ram_gb': round(hardware['total_ram'] / GIB, 1) if hardware.get('total_ram') else None,
@@ -307,11 +324,14 @@ class FaceInferenceRunner:
                     'pending_max_workers': self._pending[1] if self._pending else None}
 
     def close(self):
+        if self.checkpoints:
+            self.checkpoints.close()
         for worker in self._workers:
             worker.close()
 
-    def represent(self, **request):
-        image_path = request.get('img_path')
+    def represent(self, *, cache_result=True, **request):
+        # Temporary snapshots are already shared by content in ScanCheckpoints.
+        image_path = request.get('img_path') if cache_result else None
         stat = os.stat(image_path) if isinstance(image_path, str) else None
         key = (tuple(sorted(request.items())), stat.st_size, stat.st_mtime_ns) if stat else None
         report_scan_activity('Đang chờ bộ nhận diện', ai_slot=None)
@@ -349,7 +369,9 @@ class FaceInferenceRunner:
                     if candidate is not None:
                         slot = candidate
                         while len(self._workers) <= slot:
-                            self._workers.append(_InferenceWorker(self.timeout, self._worker_target, self.startup_timeout, self._threads))
+                            self._workers.append(_InferenceWorker(
+                                self.timeout, self._worker_target, self.startup_timeout,
+                                self._threads, allow_gpu=slot == 0))
                         self._busy.add(slot)
                         if key is not None:
                             self._inflight.add(key)

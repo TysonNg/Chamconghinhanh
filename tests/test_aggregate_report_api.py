@@ -65,3 +65,30 @@ def test_aggregate_reports_api_lists_excel_and_pdf_reports(tmp_path, monkeypatch
         ("PDF", "bao-cao-pdf", pdf_report.name),
     }
     assert all(item["download_url"].startswith("/api/") for item in payload["files"])
+
+
+def test_delete_aggregate_report_removes_only_selected_source_file(tmp_path, monkeypatch):
+    filename = "GIAI_TRINH_BAO_CAO.docx"
+    for source in ("excel", "pdf"):
+        root = tmp_path / source
+        folder = root / "dot-cham-cong"
+        folder.mkdir(parents=True)
+        (folder / filename).write_bytes(b"report")
+        (folder / "NHAN_VIEN.docx").write_bytes(b"personal")
+        monkeypatch.setattr(app_module, f"{source.upper()}_FACE_OUTPUT_DIR", str(root))
+
+    client = app_module.app.test_client()
+    url = "/api/aggregate-reports/delete"
+    report = {"source": "PDF", "folder": "dot-cham-cong", "filename": filename}
+    assert client.post(url, json={**report, "filename": "NHAN_VIEN.docx"}).status_code == 400
+    assert client.post(url, json={**report, "folder": "../excel"}).status_code == 400
+    assert client.post(url, json={**report, "source": "Other"}).status_code == 400
+    assert client.post(url, json=report).get_json()["success"]
+    assert client.post(url, json=report).status_code == 404
+    assert (tmp_path / "pdf" / "dot-cham-cong" / "NHAN_VIEN.docx").is_file()
+    remaining = client.get("/api/aggregate-reports").get_json()["files"]
+    assert [(file["source"], file["name"]) for file in remaining] == [("Excel", filename)]
+
+
+def test_supplement_routes_have_been_removed():
+    assert not any(rule.rule.startswith("/api/supplement/") for rule in app_module.app.url_map.iter_rules())

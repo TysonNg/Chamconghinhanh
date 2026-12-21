@@ -7,14 +7,15 @@ import re
 import threading
 import time
 import uuid
+from functools import lru_cache
 from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from flask import Blueprint, jsonify, request, send_file
-from PIL import Image
+from PIL import Image, ImageOps
 from src.attendance_dates import canonical_day_path, parse_attendance_date, resolve_day_folder
+from src.photo_inventory import IMAGE_EXTENSIONS, image_count, images, visible_image
 
-_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif"}
 _manifest_lock = threading.Lock()
 
 def safe_component(value):
@@ -26,6 +27,19 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
     bp = Blueprint("daily_photos", __name__)
     word_exports = {}
     word_exports_lock = threading.Lock()
+
+    # Keep previews in RAM only. Limit concurrent decodes of large camera files.
+    decoders = threading.BoundedSemaphore(2)
+
+    @lru_cache(maxsize=512)
+    def preview(path, version):
+        with decoders, Image.open(path) as image:
+            if image.width * image.height > 40_000_000:
+                raise ValueError("Ảnh vượt quá 40 megapixel")
+            image.thumbnail((360, 360), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            ImageOps.exif_transpose(image).convert("RGB").save(output, "JPEG", quality=82)
+            return output.getvalue()
 
     def evidence_write_guard(action):
         from functools import wraps
@@ -78,13 +92,6 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
             folder.mkdir(parents=True, exist_ok=True)
         return project, folder
 
-    def images(folder):
-        from src.supplement_evidence import evidence_is_visible
-        if not folder.is_dir():
-            return []
-        return sorted(p for p in folder.iterdir()
-                      if p.is_file() and not p.is_symlink() and p.suffix.lower() in _EXTENSIONS and evidence_is_visible(p))
-
     @bp.get("/api/photos/daily")
     def stats():
         project, root = project_path(request.args)
@@ -96,7 +103,7 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
         for d in range(1, calendar.monthrange(first.year, first.month)[1] + 1):
             day = date(first.year, first.month, d)
             result = resolve_day_folder(root, day)
-            count = len(images(result.path)) if result.path else 0
+            count = image_count(result.path) if result.path else 0
             days.append({"day": f"{d:02}", "date": day.isoformat(), "image_count": count,
                          "has_images": bool(count), "status": result.status, "reason": result.reason})
         legacy = [p.name for p in root.iterdir() if p.is_dir() and re.fullmatch(r"\d{1,2}", p.name)] if root.exists() else []
@@ -117,9 +124,12 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
     def listing(day):
         target = requested_day(request.args, day)
         project, folder = folder_for(request.args, target)
-        photos = [{**shift_info(p), "filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1),
-                   "url": "/api/photos/view/daily?" + urlencode({"project": project, "date": target.isoformat(), "filename": p.name})}
-                  for p in images(folder)]
+        photos = []
+        for p in images(folder):
+            url = "/api/photos/view/daily?" + urlencode(
+                {"project": project, "date": target.isoformat(), "filename": p.name})
+            photos.append({**shift_info(p), "filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1),
+                           "url": url, "thumbnail_url": url + "&thumbnail=1"})
         return jsonify(success=True, project=project, date=target.isoformat(), day=f"{target.day:02}",
                        photos=photos, total=len(photos))
 
@@ -219,8 +229,22 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
         name = safe_component(request.args.get("filename"))
         _, folder = folder_for(request.args, requested_day(request.args))
         p = folder / name
-        if p not in images(folder):
+        if (folder.is_symlink() or not folder.resolve().is_relative_to(folder.parent.resolve())
+                or not visible_image(p)):
             return jsonify(error="Không tìm thấy ảnh"), 404
+        if request.args.get("thumbnail") == "1":
+            try:
+                info = p.stat()
+                version = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                data = preview(p, version)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                # Keep formats readable by the browser available for viewing.
+                return send_file(p)
+            response = app.response_class(data, mimetype="image/jpeg")
+            response.cache_control.private = True
+            response.cache_control.no_cache = True
+            response.add_etag()
+            return response.make_conditional(request)
         return send_file(p)
 
     @bp.post("/api/photos/daily/upload")
@@ -234,7 +258,7 @@ def register_daily_photo_routes(app, input_root, project_resolver=None, evidence
         prepared = []
         for file in files:
             name = safe_component(file.filename)
-            if Path(name).suffix.lower() not in _EXTENSIONS:
+            if Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
                 raise ValueError("Định dạng ảnh không hỗ trợ")
             raw = file.read(20 * 1024 * 1024 + 1)
             if len(raw) > 20 * 1024 * 1024:

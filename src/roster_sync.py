@@ -39,7 +39,7 @@ def sync_roster(r, project_id, apply=False, expected_token=None, effective_date=
     skipped = skipped or []
     if not isinstance(skipped,list) or not all(isinstance(key,str) for key in skipped):
         raise ValueError('Danh sách bỏ qua không hợp lệ')
-    if apply and token != expected_token:
+    if (apply or expected_token is not None) and token != expected_token:
         raise ValueError('Bảng đã thay đổi; xem trước lại')
     effective = _day(effective_date or date.today().isoformat())
     if effective > date.today().isoformat():

@@ -57,9 +57,50 @@ async function parseJsonResponse(response) {
     }
 }
 
-async function apiGet(url) {
-    const response = await fetch(url);
-    return parseJsonResponse(response);
+const pendingViews = new WeakMap();
+
+function startSkeleton(target) {
+    pendingViews.get(target)?.();
+    const table = target.tagName === 'TBODY';
+    const counts = {'days-picker-grid': 31, 'daily-photos-gallery': 12, 'employee-cards-grid': 8};
+    const count = counts[target.id] || 4;
+    const nodes = [];
+    target.setAttribute('aria-busy', 'true');
+    const timer = setTimeout(() => {
+        const columns = target.closest('table')?.tHead?.rows[0]?.cells.length || 1;
+        for (let i = 0; i < count; i++) {
+            const node = document.createElement(table ? 'tr' : 'div');
+            node.className = 'skeleton-item';
+            node.setAttribute('aria-hidden', 'true');
+            if (table) {
+                for (let col = 0; col < columns; col++) node.insertCell().innerHTML = '<span></span>';
+            }
+            nodes.push(node);
+        }
+        target.classList.add('show-skeleton');
+        target.append(...nodes);
+    }, 150);
+    function finish() {
+        if (pendingViews.get(target) !== finish) return;
+        clearTimeout(timer);
+        nodes.forEach(node => node.remove());
+        target.classList.remove('show-skeleton');
+        target.removeAttribute('aria-busy');
+        pendingViews.delete(target);
+    }
+    pendingViews.set(target, finish);
+    return finish;
+}
+
+async function apiGet(url, regionId, signal) {
+    const target = regionId && document.getElementById(regionId);
+    const finish = target && startSkeleton(target);
+    try {
+        const response = await fetch(url, {signal});
+        return await parseJsonResponse(response);
+    } finally {
+        finish?.();
+    }
 }
 
 async function apiPost(url, data = {}) {
@@ -107,11 +148,7 @@ function initVietnameseDatePickers() {
             ],
             altInput: true,
             altInputClass: 'form-input vn-month-picker-alt',
-            defaultDate: currentVal,
-            onChange: function(selectedDates, dateStr, instance) {
-                instance.element.value = dateStr;
-                instance.element.dispatchEvent(new Event('change', { bubbles: true }));
-            }
+            defaultDate: currentVal
         });
     }
 
@@ -187,8 +224,7 @@ const VALID_TABS = {
     process: ['excel', 'pdf'],
     results: ['excel', 'pdf', 'summary'],
     photos: ['daily', 'portraits'],
-    zalo: [],
-    supplement: []
+    zalo: []
 };
 
 let currentActiveTab = 'process';
@@ -294,6 +330,7 @@ function switchTab(tabId, targetSubtab = null, pushHistory = true) {
         tabId = 'process';
     }
 
+    if (currentActiveTab === 'photos' && tabId !== 'photos') cancelPhotoLoads();
     currentActiveTab = tabId;
 
     document.querySelectorAll('.nav-item').forEach(nav => {
@@ -308,8 +345,7 @@ function switchTab(tabId, targetSubtab = null, pushHistory = true) {
         process: 'Xử Lý Chấm Công',
         results: 'Báo Cáo & Kết Quả',
         photos: 'Quản Lý Ảnh',
-        zalo: 'Đồng Bộ & Tải Ảnh Zalo',
-        supplement: 'Bổ Sung Ảnh Chấm Công'
+        zalo: 'Đồng Bộ & Tải Ảnh Zalo'
     };
     const titleEl = document.querySelector('.page-title');
     if (titleEl) titleEl.textContent = titles[tabId] || 'Chấm Công';
@@ -336,15 +372,6 @@ function switchTab(tabId, targetSubtab = null, pushHistory = true) {
             }
         } catch (e) {
             console.error('[TabNav] Lỗi initZaloTab:', e);
-        }
-    } else if (tabId === 'supplement') {
-        try {
-            if (typeof supplementLoadRecords === 'function') {
-                supplementLoadRecords();
-                supplementLoadEmployees();
-            }
-        } catch (e) {
-            console.error('[TabNav] Lỗi supplementLoadRecords:', e);
         }
     }
 
@@ -387,14 +414,12 @@ document.querySelectorAll('.nav-item').forEach(item => {
     });
 });
 
-// Khôi phục tab ngay khi script load (DOM đã sẵn sàng vì script ở cuối body)
-initTabFromUrl(false);
 // ==================== Results ====================
 
 async function loadAggregateReports(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/aggregate-reports');
+            const data = await apiGet('/api/aggregate-reports', 'aggregate-reports-table-body');
             const tbody = document.getElementById('aggregate-reports-table-body');
             if (!tbody) return;
 
@@ -403,18 +428,23 @@ async function loadAggregateReports(btn) {
                     return `
                         <tr>
                             <td>${index + 1}</td>
-                            <td>${file.name}</td>
-                            <td><span class="badge">${file.source}</span></td>
-                            <td>${file.folder}</td>
+                            <td>${escapeHtml(file.name)}</td>
+                            <td><span class="badge">${escapeHtml(file.source)}</span></td>
+                            <td>${escapeHtml(file.folder)}</td>
                             <td>${formatFileSize(file.size)}</td>
                             <td>
                                 <div style="display:flex;gap:6px;align-items:center;justify-content:center;">
-                                    <a href="${file.download_url}" class="btn btn-primary btn-sm">Tải về</a>
+                                    <a href="${escapeHtml(file.download_url)}" class="btn btn-primary btn-sm">Tải về</a>
+                                    <button type="button" class="btn btn-danger-outline btn-sm" data-delete-aggregate-report>Xóa</button>
                                 </div>
                             </td>
                         </tr>
                     `;
                 }).join('');
+                tbody.querySelectorAll('[data-delete-aggregate-report]').forEach((button, index) => {
+                    const {source, folder, name} = data.files[index];
+                    button.onclick = () => deleteAggregateReport(source, folder, name);
+                });
             } else {
                 tbody.innerHTML = '<tr><td colspan="6" class="empty-message">Chưa có file giải trình tổng hợp. Hãy chạy quét mặt từ Excel hoặc PDF.</td></tr>';
             }
@@ -422,6 +452,18 @@ async function loadAggregateReports(btn) {
             console.error('Lỗi tải báo cáo tổng hợp:', error);
         }
     });
+}
+
+async function deleteAggregateReport(source, folder, filename) {
+    if (!await confirmAction(`Xóa file báo cáo "${filename}"?`)) return;
+    try {
+        const result = await apiPost('/api/aggregate-reports/delete', {source, folder, filename});
+        if (!result.success) throw new Error(result.error || 'Không thể xóa báo cáo');
+        showToast('Đã xóa báo cáo', 'success');
+        await loadAggregateReports();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
 }
 
 // ==================== PDF Extraction ====================
@@ -495,8 +537,25 @@ async function handlePDFFile(file) {
 
 function scanMonthControls() {
     const year = new Date().getFullYear();
-    return `<label style="font-size:12px">Tháng quét <select class="face-scan-month form-input" aria-label="Tháng quét" style="width:130px;display:inline-block"><option value="">Theo bảng</option>${Array.from({length:12},(_,i) => `<option value="${String(i+1).padStart(2,'0')}">Tháng ${i+1}</option>`).join('')}</select></label><label style="font-size:12px">Năm <select class="face-scan-year form-input" aria-label="Năm quét" style="width:95px;display:inline-block">${Array.from({length:31},(_,i) => year-20+i).map(y => `<option value="${y}" ${y===year ? 'selected' : ''}>${y}</option>`).join('')}</select></label>`;
+    return `<label>Tháng <select class="face-scan-month form-input" aria-label="Tháng quét"><option value="">Theo bảng</option>${Array.from({length:12},(_,i) => `<option value="${String(i+1).padStart(2,'0')}">Tháng ${i+1}</option>`).join('')}</select></label><label>Năm <select class="face-scan-year form-input" aria-label="Năm quét">${Array.from({length:31},(_,i) => year-20+i).map(y => `<option value="${y}" ${y===year ? 'selected' : ''}>${y}</option>`).join('')}</select></label>`;
 }
+
+function batchFileListToggle(folder, listId, countLabel) {
+    const name = folder.source_filename ? folder.source_filename.replace(/\.[^.]+$/, '') : folder.folder;
+    const title = escapeHtml(`${name} (${folder.count} ${countLabel}) · ${folder.project_name || 'Chưa gán dự án'}`);
+    return `<button type="button" class="batch-file-list-toggle" aria-expanded="false" aria-controls="${listId}" title="${title}" onclick="toggleBatchFileList(this)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        <span>${title}</span>
+    </button>`;
+}
+
+function toggleBatchFileList(button) {
+    const list = document.getElementById(button.getAttribute('aria-controls'));
+    if (!list) return;
+    list.hidden = !list.hidden;
+    button.setAttribute('aria-expanded', String(!list.hidden));
+}
+
 let extractionProjectFolder = null;
 async function assignBatchProject(folder, kind) {
     extractionProjectKind = kind;
@@ -617,7 +676,7 @@ async function checkPDFProgress() {
 async function loadPDFUploads(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/pdf/uploads');
+            const data = await apiGet('/api/pdf/uploads', 'pdf-uploads-table-body');
             const tbody = document.getElementById('pdf-uploads-table-body');
 
             if (data.files && data.files.length > 0) {
@@ -661,29 +720,28 @@ function selectPDFForExtract(filename) {
 async function loadPDFExtractedFiles(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/pdf/files');
+            const data = await apiGet('/api/pdf/files', 'pdf-extracted-files');
             const container = document.getElementById('pdf-extracted-files');
 
             if (data.folders && data.folders.length > 0) {
                 document.getElementById('stat-pdf-extracted').textContent = data.folders.length;
 
                 let html = '';
-                for (const folder of data.folders) {
+                for (const [index, folder] of data.folders.entries()) {
                     const safeFolder = folder.folder.replace(/'/g, "\\'");
+                    const listId = `pdf-extracted-list-${index}`;
                     html += `
-                        <div class="card" style="margin-bottom: 16px;">
-                            <div class="card-header">
-                                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                                    <h3 style="margin:0;">${escapeHtml(folder.source_filename ? folder.source_filename.replace(/\.[^.]+$/, '') : folder.folder)} (${folder.count} files) · ${escapeHtml(folder.project_name || 'Chưa gán dự án')}</h3>
-                                    ${scanMonthControls()}
-                                    <button class="btn btn-primary btn-sm" onclick="startPDFFaceAnalyze('${safeFolder}', this, '${folder.project_id || ''}')">Quét mặt</button>
-                                    <button class="btn btn-secondary btn-sm" onclick="assignBatchProject('${safeFolder}', 'pdf')">${folder.project_id ? 'Đổi dự án' : 'Gán dự án'}</button>
-                                    <button class="btn btn-icon-danger btn-sm" title="Xóa đợt này" onclick="deletePDFExtractedFolder('${safeFolder}')">
-                                        ${TRASH_ICON_SVG}<span>Xóa đợt</span>
-                                    </button>
-                                </div>
+                        <div class="card">
+                            <div class="card-header batch-file-header">
+                                ${batchFileListToggle(folder, listId, 'tệp')}
+                                ${scanMonthControls()}
+                                <button class="btn btn-primary btn-sm" onclick="startPDFFaceAnalyze('${safeFolder}', this, '${folder.project_id || ''}')">Quét mặt</button>
+                                <button class="btn btn-secondary btn-sm" onclick="assignBatchProject('${safeFolder}', 'pdf')">${folder.project_id ? 'Đổi dự án' : 'Gán dự án'}</button>
+                                <button class="btn btn-icon-danger btn-sm" title="Xóa đợt này" onclick="deletePDFExtractedFolder('${safeFolder}')">
+                                    ${TRASH_ICON_SVG}<span>Xóa đợt</span>
+                                </button>
                             </div>
-                            <div class="card-body">
+                            <div class="card-body batch-file-list" id="${listId}" hidden>
                                 <div class="table-container">
                                     <table class="data-table">
                                         <thead>
@@ -897,7 +955,7 @@ async function checkPDFFaceProgress() {
 async function loadPDFFaceFiles(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/pdf/face/files');
+            const data = await apiGet('/api/pdf/face/files', 'pdf-face-files');
             const container = document.getElementById('pdf-face-files');
 
             if (data.folders && data.folders.length > 0) {
@@ -982,9 +1040,9 @@ async function refreshData(btn) {
         } else if (tabId === 'results') {
             await switchResultSubtab(currentResultSubtab, false);
         } else if (tabId === 'photos') {
-            await switchPhotoSubtab(currentPhotoSubtab, false);
+            await switchPhotoSubtab(currentPhotoSubtab, false, true);
         } else if (tabId === 'zalo') {
-            if (typeof initZaloTab === 'function') initZaloTab();
+            if (typeof initZaloTab === 'function') await initZaloTab(true);
         }
         showToast('Đã làm mới dữ liệu', 'success');
     });
@@ -1179,7 +1237,7 @@ async function checkExcelProgress() {
 async function loadExcelUploads(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/excel/uploads');
+            const data = await apiGet('/api/excel/uploads', 'excel-uploads-table-body');
             const tbody = document.getElementById('excel-uploads-table-body');
             const count = data.files ? data.files.length : 0;
             document.getElementById('stat-excel-uploads').textContent = count;
@@ -1223,34 +1281,33 @@ function selectExcelForExtract(filename) {
 async function loadExcelExtractedFiles(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/excel/files');
+            const data = await apiGet('/api/excel/files', 'excel-extracted-files');
             const container = document.getElementById('excel-extracted-files');
             if (data.folders && data.folders.length > 0) {
                 let totalFiles = 0;
                 let html = '';
-                for (const folder of data.folders) {
+                for (const [index, folder] of data.folders.entries()) {
                     const safeFolder = folder.folder.replace(/'/g, "\\'");
+                    const listId = `excel-extracted-list-${index}`;
                     totalFiles += folder.count;
                     html += `
-                        <div class="card" style="margin-bottom: 16px;">
-                            <div class="card-header">
-                                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                                    <h3 style="margin:0;">${escapeHtml(folder.source_filename ? folder.source_filename.replace(/\.[^.]+$/, '') : folder.folder)} (${folder.count} người) · ${escapeHtml(folder.project_name || 'Chưa gán dự án')}</h3>
-                                    ${scanMonthControls()}
-                                    <button class="btn btn-primary btn-sm" onclick="startExcelFaceAnalyze('${safeFolder}', this, '${folder.project_id || ''}')">Quét mặt</button>
-                                    <button class="btn btn-secondary btn-sm" onclick="assignBatchProject('${safeFolder}', 'excel')">${folder.project_id ? 'Đổi dự án' : 'Gán dự án'}</button>
-                                    <button class="btn btn-secondary btn-sm" onclick="openExcelExtractedFolder('${safeFolder}')" title="Mở thư mục chứa các file Word">
-                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                            <path d="M3 5h6l2 2h10v12H3z"></path>
-                                        </svg>
-                                        <span>Mở thư mục Word</span>
-                                    </button>
-                                    <button class="btn btn-icon-danger btn-sm" title="Xóa đợt này" onclick="deleteExcelExtractedFolder('${safeFolder}')">
-                                        ${TRASH_ICON_SVG}<span>Xóa đợt</span>
-                                    </button>
-                                </div>
+                        <div class="card">
+                            <div class="card-header batch-file-header">
+                                ${batchFileListToggle(folder, listId, 'người')}
+                                ${scanMonthControls()}
+                                <button class="btn btn-primary btn-sm" onclick="startExcelFaceAnalyze('${safeFolder}', this, '${folder.project_id || ''}')">Quét mặt</button>
+                                <button class="btn btn-secondary btn-sm" onclick="assignBatchProject('${safeFolder}', 'excel')">${folder.project_id ? 'Đổi dự án' : 'Gán dự án'}</button>
+                                <button class="btn btn-secondary btn-sm" onclick="openExcelExtractedFolder('${safeFolder}')" title="Mở thư mục Word">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <path d="M3 5h6l2 2h10v12H3z"></path>
+                                    </svg>
+                                    <span>Thư mục Word</span>
+                                </button>
+                                <button class="btn btn-icon-danger btn-sm" title="Xóa đợt này" onclick="deleteExcelExtractedFolder('${safeFolder}')">
+                                    ${TRASH_ICON_SVG}<span>Xóa đợt</span>
+                                </button>
                             </div>
-                            <div class="card-body">
+                            <div class="card-body batch-file-list" id="${listId}" hidden>
                                 <div class="table-container">
                                     <table class="data-table">
                                         <thead>
@@ -1541,7 +1598,7 @@ async function confirmClearFaceCache() {
 async function loadExcelFaceFiles(btn) {
     return withLoading(btn, async () => {
         try {
-            const data = await apiGet('/api/excel/face/files');
+            const data = await apiGet('/api/excel/face/files', 'excel-face-files');
             const container = document.getElementById('excel-face-files');
             if (data.folders && data.folders.length > 0) {
                 let html = '';
@@ -1796,13 +1853,10 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 
+let projectsReady;
 document.addEventListener('DOMContentLoaded', () => {
+    projectsReady = loadProjects().finally(() => { projectsReady = null; });
     initTabFromUrl(false);
-    loadProjects().then(() => {
-        if (currentActiveTab === 'photos' && currentPhotoSubtab === 'daily') {
-            loadDailyPhotosStats();
-        }
-    });
 });
 
 // ==================== QUẢN LÝ ẢNH & DỰ ÁN ====================
@@ -1904,11 +1958,8 @@ function onProjectChange(newProject) {
     
     updateProjectMetrics();
     
-    if (currentPhotoSubtab === 'daily') {
-        loadDailyPhotosStats();
-    } else {
-        loadPortraits();
-    }
+    lastGallery = null;
+    if (currentActiveTab === 'photos') switchPhotoSubtab(currentPhotoSubtab, false, true);
 }
 
 function openCreateProjectModal() {
@@ -1988,7 +2039,17 @@ async function confirmDeleteProject() {
 }
 
 // --- Sub-tab Photo Navigation ---
-function switchPhotoSubtab(subtab, updateUrl = true) {
+let calendarRequest, galleryRequest, portraitRequest;
+let lastGallery = null;
+
+function cancelPhotoLoads() {
+    calendarRequest?.abort();
+    galleryRequest?.abort();
+    portraitRequest?.abort();
+}
+
+async function switchPhotoSubtab(subtab, updateUrl = true, refresh = false) {
+    if (subtab !== currentPhotoSubtab) cancelPhotoLoads();
     currentPhotoSubtab = subtab;
     const isDaily = subtab === 'daily';
     const btnDaily = document.getElementById('subtab-photo-btn-daily');
@@ -2001,15 +2062,18 @@ function switchPhotoSubtab(subtab, updateUrl = true) {
     if (contentDaily) contentDaily.classList.toggle('active', isDaily);
     if (contentPortraits) contentPortraits.classList.toggle('active', !isDaily);
 
-    if (isDaily) {
-        loadDailyPhotosStats();
-    } else {
-        loadPortraits();
-    }
-
     if (updateUrl && currentActiveTab === 'photos') {
         updateUrlParams('photos', subtab, false);
     }
+    const ready = projectsReady;
+    if (ready) await ready;
+    if (currentActiveTab !== 'photos' || currentPhotoSubtab !== subtab) return;
+    if (!isDaily) return loadPortraits();
+    // Reuse the already-rendered grid for quick tab switches only.
+    if (!refresh && lastGallery?.project === currentProjectName &&
+        lastGallery.period === selectedPhotoPeriod() && lastGallery.day === activeSelectedDay &&
+        Date.now() - lastGallery.loadedAt < 10000) return;
+    return loadDailyPhotosStats();
 }
 
 // --- Daily Camera Photos Management ---
@@ -2043,11 +2107,24 @@ async function mapLegacyPhotoDay() {
 }
 
 async function loadDailyPhotosStats(btn) {
+    calendarRequest?.abort();
+    galleryRequest?.abort();
+    calendarRequest = new AbortController();
+    const {signal} = calendarRequest;
+    const grid = document.getElementById('days-picker-grid');
+    if (!grid) return;
+    const period = selectedPhotoPeriod();
+    if (lastGallery?.project !== currentProjectName || lastGallery.period !== period) {
+        grid.replaceChildren();
+        clearDayGallery();
+        document.getElementById('selected-day-badge').textContent = '…';
+    }
+    lastGallery = null;
     return withLoading(btn, async () => {
         try {
-            const res = await apiGet(`/api/photos/daily?project=${encodeURIComponent(currentProjectName)}&period=${selectedPhotoPeriod()}`);
-            const grid = document.getElementById('days-picker-grid');
-            if (!grid) return;
+            const res = await apiGet(`/api/photos/daily?project=${encodeURIComponent(currentProjectName)}&period=${period}`, 'days-picker-grid', signal);
+            if (signal.aborted) return;
+            if (!res.success || !Array.isArray(res.days)) throw new Error(res.error || 'Không tải được lịch ảnh');
             grid.innerHTML = '';
 
             let lastDayWithImages = null;
@@ -2079,9 +2156,12 @@ async function loadDailyPhotosStats(btn) {
             }
 
             if (res.days && !res.days.some(d => d.day === activeSelectedDay)) activeSelectedDay = '01';
-            selectDay(activeSelectedDay);
             updateProjectMetrics();
+            await selectDay(activeSelectedDay);
         } catch (err) {
+            if (signal.aborted) return;
+            grid.textContent = err.message;
+            clearDayGallery();
             console.error('Lỗi tải thống kê ảnh ngày:', err);
         }
     });
@@ -2095,7 +2175,15 @@ function selectDay(day) {
     const badgeEl = document.getElementById('selected-day-badge');
     if (badgeEl) badgeEl.textContent = selectedPhotoDate(day);
 
-    loadSelectedDayPhotos(day);
+    return loadSelectedDayPhotos(day);
+}
+
+function clearDayGallery() {
+    document.getElementById('daily-photos-gallery')?.replaceChildren();
+    const count = document.getElementById('selected-day-subinfo');
+    if (count) count.textContent = '';
+    const remove = document.getElementById('btn-delete-all-day-photos');
+    if (remove) remove.style.display = 'none';
 }
 
 async function loadSelectedDayPhotos(day) {
@@ -2103,15 +2191,21 @@ async function loadSelectedDayPhotos(day) {
     const subinfo = document.getElementById('selected-day-subinfo');
     const btnDeleteAll = document.getElementById('btn-delete-all-day-photos');
     if (!gallery) return;
-
+    galleryRequest?.abort();
+    galleryRequest = new AbortController();
+    const {signal} = galleryRequest;
+    lastGallery = null;
+    clearDayGallery();
     try {
-        const res = await apiGet(`/api/photos/daily/${selectedPhotoDate(day)}?project=${encodeURIComponent(currentProjectName)}`);
+        const res = await apiGet(`/api/photos/daily/${selectedPhotoDate(day)}?project=${encodeURIComponent(currentProjectName)}`, 'daily-photos-gallery', signal);
+        if (signal.aborted) return;
         if (!res.success) {
             gallery.textContent = res.error || 'Cần kiểm tra ngày ảnh';
             if (btnDeleteAll) btnDeleteAll.style.display = 'none';
             return;
         }
         if (res.success && Array.isArray(res.photos)) {
+            lastGallery = {project: currentProjectName, period: selectedPhotoPeriod(), day, loadedAt: Date.now()};
             const count = res.photos.length;
             if (subinfo) subinfo.textContent = `(${count} ảnh)`;
             if (btnDeleteAll) btnDeleteAll.style.display = count > 0 ? 'inline-flex' : 'none';
@@ -2136,15 +2230,15 @@ async function loadSelectedDayPhotos(day) {
                 if (!photos.length) return '';
                 return `<div style="grid-column:1 / -1; font-weight:600; padding-top:12px">${label} (${photos.length} ảnh)</div>` + photos.map(p => `
                 <div class="thumb-card">
-                    <div class="thumb-img-wrap" onclick="openLightbox('${p.url}', 'Ảnh camera ngày ${day} - ${p.filename}')">
-                        <img src="${p.url}" alt="${p.filename}" loading="lazy">
+                    <div class="thumb-img-wrap" data-original="${escapeHtml(p.url)}" onclick="openLightbox(this.dataset.original, 'Ảnh camera ngày ${day} - ' + this.firstElementChild.alt)">
+                        <img src="${escapeHtml(p.thumbnail_url || p.url)}" alt="${escapeHtml(p.filename)}" loading="lazy" decoding="async">
                     </div>
                     <div class="thumb-info">
-                        <div class="thumb-name" title="${p.filename}">${p.filename}</div>
+                        <div class="thumb-name" title="${escapeHtml(p.filename)}">${escapeHtml(p.filename)}</div>
                         <div class="thumb-size">${p.size_kb} KB${p.send_time ? ` · ${escapeHtml(p.send_time)}` : ''}</div>
                     </div>
                     <div class="thumb-actions">
-                        <button class="btn btn-icon-danger btn-sm" onclick="deleteDailyPhoto('${p.filename}')" title="Xóa ảnh này">
+                        <button class="btn btn-icon-danger btn-sm" data-filename="${escapeHtml(p.filename)}" onclick="deleteDailyPhoto(this.dataset.filename)" title="Xóa ảnh này">
                             ${TRASH_ICON_SVG}
                         </button>
                     </div>
@@ -2153,6 +2247,9 @@ async function loadSelectedDayPhotos(day) {
             }).join('');
         }
     } catch (err) {
+        if (signal.aborted) return;
+        lastGallery = null;
+        gallery.textContent = 'Không tải được ảnh. Vui lòng thử lại.';
         console.error('Lỗi nạp ảnh ngày:', err);
     }
 }
@@ -2403,20 +2500,22 @@ async function submitDeleteAllDaysPhotosDirect(scope = 'period', btn = null) {
 
 // --- Employee Portraits Management & Transfer ---
 async function loadPortraits(btn) {
+    portraitRequest?.abort();
+    portraitRequest = new AbortController();
+    const {signal} = portraitRequest;
     return withLoading(btn, async () => {
         try {
             const searchInput = document.getElementById('employee-search-input');
             const kw = searchInput ? searchInput.value.trim() : '';
-            const res = await apiGet(`/api/portraits?project=${encodeURIComponent(currentProjectName)}&search=${encodeURIComponent(kw)}`);
+            const res = await apiGet(`/api/portraits?project=${encodeURIComponent(currentProjectName)}&search=${encodeURIComponent(kw)}`, 'employee-cards-grid', signal);
+            if (signal.aborted) return;
             if (res.success && Array.isArray(res.employees)) {
                 allEmployeesList = res.employees;
                 renderEmployeeCards(allEmployeesList);
-                const supplementSelect = document.getElementById('supp-employee');
-                if (supplementSelect) { supplementSelect.replaceChildren(); for (const employee of allEmployeesList) { const option = document.createElement('option'); option.value = employee.employee_id; option.textContent = employee.name; supplementSelect.appendChild(option); } }
                 updateProjectMetrics();
             }
         } catch (err) {
-            console.error('Lỗi nạp danh sách nhân viên:', err);
+            if (!signal.aborted) console.error('Lỗi nạp danh sách nhân viên:', err);
         }
     });
 }
@@ -2728,57 +2827,90 @@ let uploadedRosterSync = null;
 async function syncUploadedRoster(filename, kind) {
     uploadedRosterSync = {filename, kind, preview: null, selections: {}, skipped: []};
     document.getElementById('roster-sync-filename').textContent = filename;
-    const now = new Date();
-    document.getElementById('roster-sync-effective').value = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
     const select = document.getElementById('roster-sync-project');
     select.replaceChildren(new Option('-- Chọn dự án nhận nhân viên --', ''));
     allProjectsList.forEach(p => select.add(new Option(p.name, p.project_id)));
-    select.onchange = () => { uploadedRosterSync.selections = {}; uploadedRosterSync.skipped = []; uploadedRosterSync.preview = null; document.getElementById('roster-sync-preview').textContent = 'Bấm Xem trước để đối chiếu với dự án này.'; document.getElementById('roster-sync-apply').disabled = true; };
-    document.getElementById('roster-sync-preview').textContent = 'Chọn dự án để xem trước. Hồ sơ nhân viên chưa được thay đổi.';
-    document.getElementById('roster-sync-apply').disabled = true;
-    document.getElementById('roster-sync-effective').onchange = () => { uploadedRosterSync.preview = null; document.getElementById('roster-sync-apply').disabled = true; };
+    const content = document.getElementById('roster-sync-preview');
+    const applyButton = document.getElementById('roster-sync-apply');
+    select.onchange = () => {
+        uploadedRosterSync.selections = {};
+        uploadedRosterSync.skipped = [];
+        uploadedRosterSync.preview = null;
+        uploadedRosterSync.previewRequest = null;
+        content.inert = false;
+        content.textContent = 'Bấm Xem trước để cập nhật danh sách.';
+        applyButton.disabled = true;
+    };
+    content.textContent = 'Chọn dự án để xem trước. Hồ sơ nhân viên chưa được thay đổi.';
+    content.inert = false;
+    applyButton.disabled = true;
     openModal('modal-roster-sync');
 }
 
-async function previewUploadedRoster() {
+async function previewUploadedRoster(rosterToken = null) {
     const state = uploadedRosterSync;
     const projectId = document.getElementById('roster-sync-project').value;
     if (!projectId) return showToast('Chọn dự án nhận nhân viên', 'warning');
     const content = document.getElementById('roster-sync-preview');
+    if (state.previewRequest) return;
+    const request = Symbol();
+    state.previewRequest = request;
+    const isCurrent = () => state === uploadedRosterSync && state.previewRequest === request;
+    const scrollTop = content.querySelector('.roster-table-wrap')?.scrollTop || 0;
+    const previewScrollTop = content.scrollTop;
     state.preview = null;
     document.getElementById('roster-sync-apply').disabled = true;
-    content.textContent = 'Đang đọc bảng...';
+    content.inert = true;
+    if (!rosterToken) content.textContent = 'Đang đọc bảng...';
     try {
-        let imported;
-        if (state.localFile) {
-            const form = new FormData(); form.append('file', state.localFile); form.append('project_id', projectId);
-            imported = await fetch('/api/portraits/import-file', {method:'POST', body:form}).then(r => r.json());
-        } else {
-            imported = await apiPost('/api/portraits/import-file', {filename: state.filename, project_id: projectId});
+        if (!rosterToken) {
+            let imported;
+            if (state.localFile) {
+                const form = new FormData(); form.append('file', state.localFile); form.append('project_id', projectId);
+                imported = await fetch('/api/portraits/import-file', {method:'POST', body:form}).then(r => r.json());
+            } else {
+                imported = await apiPost('/api/portraits/import-file', {filename: state.filename, project_id: projectId});
+            }
+            if (!isCurrent()) return;
+            if (!imported.success) throw new Error(imported.error);
         }
-        if (!imported.success) throw new Error(imported.error);
-        const preview = await apiPost('/api/portraits/import-roster', {project_id: projectId, authoritative: true, selections: state.selections, skipped: state.skipped, effective_date: document.getElementById('roster-sync-effective').value});
+        const preview = await apiPost('/api/portraits/import-roster', {project_id: projectId, authoritative: true, roster_token: rosterToken, selections: state.selections, skipped: state.skipped});
+        if (!isCurrent()) return;
         if (!preview.success) throw new Error(preview.error);
-        if (state !== uploadedRosterSync || projectId !== document.getElementById('roster-sync-project').value) return;
         state.preview = preview;
         const c = preview.counts;
-        const labels = {create:'Bổ sung mới', assign:'Cập nhật mã', restore:'Khôi phục', existing:'Đã có', conflict:'Cần chọn hồ sơ', transfer:'Chuyển về dự án', skip:'Không đồng bộ'};
-        content.innerHTML = `<div class="roster-summary">${Object.entries(labels).map(([k,v]) => `<span class="roster-badge">${v}: ${c[k] || 0}</span>`).join('')}</div><div class="roster-table-wrap"><table class="data-table"><thead><tr><th>Mã trong bảng</th><th>Nhân viên</th><th>Kết quả</th><th>Đồng bộ</th></tr></thead><tbody>${[...preview.rows].sort((a,b) => Number(b.action === 'conflict')-Number(a.action === 'conflict')).map(r => `<tr><td>${escapeHtml(r.payroll_code || '—')}</td><td>${escapeHtml(r.name)}</td><td>${r.action === 'conflict' && !r.candidates?.length ? 'Kiểm tra dữ liệu' : labels[r.action]}${r.rename ? `<div class="roster-muted">Đổi tên: ${escapeHtml(r.previous_name)} → ${escapeHtml(r.name)}</div>` : ''}${r.source_projects?.length ? `<div class="roster-muted">Từ ${escapeHtml(r.source_projects.join(', '))}</div>` : ''}${r.action === 'conflict' ? `<div class="roster-muted">${escapeHtml(r.reason)}</div>${r.candidates?.length ? `<select class="form-input" data-roster-code="${escapeHtml(r.payroll_code)}"><option value="">-- Chọn hồ sơ đúng người --</option>${r.candidates.map(e => `<option value="${escapeHtml(e.employee_id)}">${escapeHtml(e.name)} · ${escapeHtml(e.projects.join(', '))}</option>`).join('')}</select>` : ''}` : ''}</td><td><input type="checkbox" data-sync-row="${escapeHtml(r.row_key)}" ${r.action === 'skip' ? '' : 'checked'} aria-label="Đồng bộ ${escapeHtml(r.name)}"><span class="roster-muted"> ${r.action === 'skip' ? 'Không đồng bộ' : 'Đồng bộ'}</span></td></tr>`).join('')}</tbody></table></div>`;
+        const labels = {create:'Bổ sung mới', assign:'Cập nhật mã', restore:'Khôi phục', existing:'Đổi tên', conflict:'Cần chọn hồ sơ', transfer:'Chuyển về dự án', skip:'Không đồng bộ'};
+        const visibleRows = preview.rows.filter(row => row.action !== 'existing' || row.rename);
+        const visibleCounts = {...c, existing: visibleRows.filter(row => row.action === 'existing').length};
+        content.innerHTML = visibleRows.length ? `<div class="roster-summary">${Object.entries(labels).filter(([key]) => visibleCounts[key]).map(([k,v]) => `<span class="roster-badge">${v}: ${visibleCounts[k]}</span>`).join('')}</div><div class="roster-table-wrap"><table class="data-table"><thead><tr><th>Mã trong bảng</th><th>Nhân viên</th><th>Kết quả</th><th>Đồng bộ</th></tr></thead><tbody>${visibleRows.sort((a,b) => Number(b.action === 'conflict')-Number(a.action === 'conflict')).map(r => `<tr><td>${escapeHtml(r.payroll_code || '—')}</td><td>${escapeHtml(r.name)}</td><td>${r.action === 'conflict' && !r.candidates?.length ? 'Kiểm tra dữ liệu' : labels[r.action]}${r.rename ? `<div class="roster-muted">Đổi tên: ${escapeHtml(r.previous_name)} → ${escapeHtml(r.name)}</div>` : ''}${r.source_projects?.length ? `<div class="roster-muted">Từ ${escapeHtml(r.source_projects.join(', '))}</div>` : ''}${r.action === 'conflict' ? `<div class="roster-muted">${escapeHtml(r.reason)}</div>${r.candidates?.length ? `<select class="form-input" data-roster-code="${escapeHtml(r.payroll_code)}"><option value="">-- Chọn hồ sơ đúng người --</option>${r.candidates.map(e => `<option value="${escapeHtml(e.employee_id)}">${escapeHtml(e.name)} · ${escapeHtml(e.projects.join(', '))}</option>`).join('')}</select>` : ''}` : ''}</td><td><input type="checkbox" data-sync-row="${escapeHtml(r.row_key)}" ${r.action === 'skip' ? '' : 'checked'} aria-label="Đồng bộ ${escapeHtml(r.name)}"><span class="roster-muted"> ${r.action === 'skip' ? 'Không đồng bộ' : 'Đồng bộ'}</span></td></tr>`).join('')}</tbody></table></div>`
+            : '<p class="roster-muted">Không có thay đổi đối với nhân viên trong bảng.</p>';
         content.querySelectorAll('[data-sync-row]').forEach(input => input.onchange = async () => {
             const key = input.dataset.syncRow;
             state.skipped = input.checked ? state.skipped.filter(k => k !== key) : [...new Set([...state.skipped, key])];
-            await previewUploadedRoster();
+            await previewUploadedRoster(preview.roster_token);
         });
-        content.insertAdjacentHTML('beforeend', `<p class="roster-muted">${preview.outside_roster.length} hồ sơ ngoài bảng sẽ được lưu trữ: ${escapeHtml(preview.outside_roster.map(e => e.name).join(', ') || 'Không có')}. Ảnh và lịch sử được giữ.</p>`);
+        if (preview.outside_roster.length) content.insertAdjacentHTML('beforeend', `<p class="roster-muted">${preview.outside_roster.length} hồ sơ ngoài bảng sẽ được lưu trữ: ${escapeHtml(preview.outside_roster.map(e => e.name).join(', ') || 'Không có')}. Ảnh và lịch sử được giữ.</p>`);
         content.querySelectorAll('[data-roster-code]').forEach(select => select.onchange = async () => {
             if (!select.value) return;
             state.selections[select.dataset.rosterCode] = select.value;
-            await previewUploadedRoster();
+            await previewUploadedRoster(preview.roster_token);
         });
         if (c.conflict) content.insertAdjacentHTML('afterbegin', `<p class="roster-sync-blocked">Còn ${c.conflict} dòng cần xử lý bên dưới. Chọn hồ sơ nếu có danh sách, hoặc kiểm tra lỗi cụ thể trong bảng.</p>`);
+        if (rosterToken) {
+            const tableWrap = content.querySelector('.roster-table-wrap');
+            if (tableWrap) tableWrap.scrollTop = scrollTop;
+            content.scrollTop = previewScrollTop;
+        }
         document.getElementById('roster-sync-apply').disabled = !!c.conflict;
 
-    } catch (err) { content.textContent = err.message; }
+    } catch (err) {
+        if (isCurrent()) content.textContent = err.message;
+    } finally {
+        if (isCurrent()) {
+            state.previewRequest = null;
+            content.inert = false;
+        }
+    }
 }
 
 async function applyUploadedRoster() {
@@ -3203,9 +3335,9 @@ let zaloGroupsList = [];
 let zaloIsDownloading = false;
 let zaloCurrentQrSource = null;
 
-function initZaloTab() {
+function initZaloTab(refresh = false) {
     setZaloDatePreset('today');
-    loadProjectsForZalo();
+    const projects = loadProjectsForZalo(refresh);
     checkZaloStatus();
     checkActiveZaloDownload();
 
@@ -3214,6 +3346,7 @@ function initZaloTab() {
         renderZaloGroupItems(zaloGroupsList);
         restoreZaloGroupSelection();
     }
+    return projects;
 }
 
 // Kiểm tra xem hiện tại có tiến trình tải nào đang chạy ngầm hoặc chờ quét QR không
@@ -3809,7 +3942,7 @@ async function loadZaloGroups(manual = false) {
     const triggerText = document.getElementById('zalo-group-trigger-text');
 
     if (manual) appendZaloLog('[Zalo] Đang lấy danh sách nhóm từ Zalo...', 'info');
-    if (listEl) listEl.innerHTML = '<div class="zalo-dropdown-empty">Đang tải danh sách nhóm...</div>';
+    const finish = listEl && startSkeleton(listEl);
 
     try {
         const res = await fetch('/api/zalo/groups');
@@ -3829,29 +3962,25 @@ async function loadZaloGroups(manual = false) {
         }
     } catch (err) {
         if (listEl) listEl.innerHTML = `<div class="zalo-dropdown-empty">Lỗi kết nối: ${err.message}</div>`;
+    } finally {
+        finish?.();
     }
 }
 
 // Load projects into Zalo target dropdown
-async function loadProjectsForZalo() {
+async function loadProjectsForZalo(refresh) {
     const projectSel = document.getElementById('zalo-target-project');
     if (!projectSel) return;
-
-    try {
-        const res = await fetch('/api/projects');
-        const data = await res.json();
-        projectSel.innerHTML = '<option value="__AUTO__">[Tự động tạo theo tên nhóm Zalo]</option>';
-
-        if (data.success && Array.isArray(data.projects)) {
-            data.projects.forEach(p => {
-                const opt = document.createElement('option');
-                opt.value = p.name;
-                opt.textContent = `Dự án: ${p.name}`;
-                projectSel.appendChild(opt);
-            });
-        }
-    } catch (err) {
-        console.error('Lỗi nạp dự án cho Zalo:', err);
+    if (projectsReady) await projectsReady;
+    else if (refresh || !allProjectsList.length) await loadProjects();
+    const previous = projectSel.value;
+    projectSel.innerHTML = '<option value="__AUTO__">[Tự động tạo theo tên nhóm Zalo]</option>';
+    for (const project of allProjectsList) {
+        const option = document.createElement('option');
+        option.value = project.name;
+        option.textContent = `Dự án: ${project.name}`;
+        option.selected = previous === project.name;
+        projectSel.appendChild(option);
     }
 }
 
@@ -4198,10 +4327,7 @@ function listenZaloProgress() {
                         detailsEl.textContent = `Đã lưu ${actualDownloaded} ảnh vào dự án ${lastZaloDownloadedProject}. ${warningText}`;
                     }
 
-                    // Cập nhật thư viện ảnh ngay lập tức
-                    if (typeof loadDailyPhotosStats === 'function') {
-                        loadDailyPhotosStats();
-                    }
+                    lastGallery = null;
                 } else {
                     appendZaloLog('[Thất bại] Quá trình tải gặp sự cố.', 'error');
                     showToast('Tải ảnh Zalo không thành công!', 'error');
@@ -4370,13 +4496,8 @@ async function navigateToPhotosTab(targetDay, targetProject) {
     if (projToUse && typeof onProjectChange === 'function') {
         onProjectChange(projToUse);
     }
+    if (targetDay) activeSelectedDay = String(targetDay).padStart(2, '0');
     switchTab('photos', 'daily', true);
-    if (typeof loadDailyPhotosStats === 'function') {
-        await loadDailyPhotosStats();
-        if (targetDay) {
-            selectDay(String(targetDay).padStart(2, '0'));
-        }
-    }
 }
 
 // Tự động kiểm tra trạng thái Zalo khi mở trang web
@@ -4396,9 +4517,6 @@ document.addEventListener('click', (e) => {
         }
     }
 });
-
-
-// ==================== BỔ SUNG ẢNH CHẤM CÔNG (SUPPLEMENT) ====================
 
 
 // Keep destructive actions pending through confirmation, request, and refresh.
@@ -4435,328 +4553,14 @@ document.addEventListener('click', (e) => {
     deletePDFFaceFolder = guard('deletePDFFaceFolder', deletePDFFaceFolder);
     deletePDFFaceFile = guard('deletePDFFaceFile', deletePDFFaceFile);
     deleteResultFile = guard('deleteResultFile', deleteResultFile);
+    deleteAggregateReport = guard('deleteAggregateReport', deleteAggregateReport);
     confirmDeleteProject = guard('confirmDeleteProject', confirmDeleteProject);
     deleteDailyPhoto = guard('deleteDailyPhoto', deleteDailyPhoto);
     confirmDeleteAllDayPhotos = guard('confirmDeleteAllDayPhotos', confirmDeleteAllDayPhotos);
     submitDeleteAllDaysPhotosDirect = guard('submitDeleteAllDaysPhotosDirect', submitDeleteAllDaysPhotosDirect);
     deleteEmployeePhoto = guard('deleteEmployeePhoto', deleteEmployeePhoto);
     deleteEmployee = guard('deleteEmployee', deleteEmployee);
-    supplementProcess = guard('supplementProcess', supplementProcess);
-    supplementProcessAll = guard('supplementProcessAll', supplementProcessAll);
-    supplementDelete = guard('supplementDelete', supplementDelete);
 })();
-
-async function supplementLoadEmployees() {
-    const select = document.getElementById('supp-employee');
-    if (!select) return;
-    const projectId = allProjectsList.find(p => p.name === currentProjectName)?.project_id;
-    if (!projectId) return;
-    try {
-        const data = await apiGet(`/api/portraits?include_history=true&project_id=${encodeURIComponent(projectId)}`);
-        if (!data.success) throw new Error(data.error || 'Employee loading failed');
-        select.replaceChildren();
-        for (const employee of data.employees || []) {
-            const option = document.createElement('option'); option.value = employee.employee_id; option.textContent = employee.name; select.appendChild(option);
-        }
-    } catch (error) { showToast(error.message, 'error'); }
-}
-
-function supplementFileSelected(input) {
-    const nameEl = document.getElementById('supp-file-name');
-    if (input.files && input.files[0]) {
-        nameEl.textContent = input.files[0].name;
-    } else {
-        nameEl.textContent = '';
-    }
-}
-
-function supplementDropFile(e) {
-    e.preventDefault();
-    const zone = document.getElementById('supplement-upload-zone');
-    zone.classList.remove('dragover');
-    const files = e.dataTransfer.files;
-    if (files && files.length > 0) {
-        const input = document.getElementById('supp-file');
-        input.files = files;
-        supplementFileSelected(input);
-    }
-}
-
-async function supplementUpload(e) {
-    e.preventDefault();
-    const form = document.getElementById('supplement-upload-form');
-    const fileInput = document.getElementById('supp-file');
-    if (!fileInput.files || fileInput.files.length === 0) {
-        alert('Vui lòng chọn file ảnh!');
-        return;
-    }
-    
-    const btn = document.getElementById('btn-supp-upload');
-    btn.disabled = true;
-    btn.innerHTML = 'Đang upload...';
-    
-    try {
-        const formData = new FormData();
-        formData.append('photo', fileInput.files[0]);
-        formData.append('employee_id', document.getElementById('supp-employee').value);
-        formData.append('project_id', allProjectsList.find(p => p.name === currentProjectName)?.project_id || '');
-        formData.append('target_date', document.getElementById('supp-date').value);
-        const targetTime = document.getElementById('supp-time').value.trim();
-        if (targetTime) formData.append('target_time', targetTime);
-        formData.append('watermark_style', document.getElementById('supp-style').value);
-        formData.append('watermark_position', document.getElementById('supp-position').value);
-        formData.append('location_name', document.getElementById('supp-location').value);
-        formData.append('gps_coords', document.getElementById('supp-gps').value);
-        formData.append('remove_old_watermark', targetTime && document.getElementById('supp-remove-old').checked ? 'true' : 'false');
-        formData.append('modify_exif', targetTime && document.getElementById('supp-modify-exif').checked ? 'true' : 'false');
-        
-        const resp = await fetch('/api/supplement/upload', { method: 'POST', body: formData });
-        const data = await resp.json();
-        
-        if (resp.ok && data.success) {
-            alert('✅ Upload thành công! Record ID: ' + data.record.id);
-            fileInput.value = '';
-            document.getElementById('supp-file-name').textContent = '';
-            supplementLoadRecords();
-        } else {
-            alert('❌ Lỗi: ' + (data.error || 'Không rõ'));
-        }
-    } catch (err) {
-        alert('❌ Lỗi kết nối: ' + err.message);
-    } finally {
-        btn.disabled = false;
-        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Upload & Tạo Record';
-    }
-}
-
-async function supplementLoadRecords() {
-    const container = document.getElementById('supplement-records-container');
-    if (!container) return;
-    container.innerHTML = '<p style="text-align:center; padding:16px; color:var(--text-secondary)">Đang tải...</p>';
-    
-    try {
-        const resp = await fetch(`/api/supplement/records?project_id=${encodeURIComponent(allProjectsList.find(p => p.name === currentProjectName)?.project_id || '')}`);
-        const data = await resp.json();
-        
-        if (!data.success || !data.records || data.records.length === 0) {
-            container.innerHTML = '<p style="color:var(--text-secondary); text-align:center; padding:24px;">Chưa có ảnh bổ sung nào.</p>';
-            return;
-        }
-        
-        let html = '<table class="data-table" style="width:100%;">';
-        html += '<thead><tr>';
-        html += '<th>ID</th><th>Nhân viên</th><th>Ngày</th><th>Giờ</th><th>Trạng thái</th><th>Hành động</th>';
-        html += '</tr></thead><tbody>';
-        
-        for (const r of data.records) {
-            const statusBadge = {
-                'pending': '<span style="color:#f59e0b;">&#9679; Chờ xử lý</span>',
-                'processing': '<span style="color:#3b82f6;">&#9679; Đang xử lý</span>',
-                'done': '<span style="color:#22c55e;">&#9679; Hoàn thành</span>',
-                'error': '<span style="color:#ef4444;">&#9679; Lỗi</span>',
-            }[r.status] || r.status;
-            
-            let actions = '';
-            if (r.status === 'pending') {
-                actions += `<button class="btn btn-primary btn-sm" onclick="supplementProcess('${r.id}')">Xử lý</button> `;
-            }
-            if (r.status === 'done') {
-                actions += `<button class="btn btn-success btn-sm" onclick="supplementDownload('${r.id}')">Tải</button> `;
-                actions += `<button class="btn btn-secondary btn-sm" onclick="supplementPreview('${r.id}')">Xem</button> `;
-            }
-            if (r.status === 'pending' || r.status === 'error') {
-                actions += `<button class="btn btn-secondary btn-sm" onclick="supplementPreview('${r.id}')">Preview</button> `;
-            }
-            actions += `<button class="btn btn-sm" style="color:#ef4444;" onclick="supplementDelete('${r.id}')">Xóa</button>`;
-            
-            const dateFormatted = r.target_date ? r.target_date.split('-').reverse().join('/') : '';
-            
-            html += `<tr>`;
-            html += `<td><code>${r.id}</code></td>`;
-            html += `<td>${r.employee_name || ''}</td>`;
-            html += `<td>${dateFormatted}</td>`;
-            html += `<td>${r.target_time || ''}</td>`;
-            html += `<td>${statusBadge}`;
-            for (const [label,value] of [['Date',r.date_status],['Face',r.face_status],['Integrity',r.integrity_status],['Storage',r.storage_status],['Watermark',r.processing?.watermark],['EXIF',r.processing?.exif],['Can apply',r.can_apply],['Reasons',r.reasons]]) {
-                const text = `${label}: ${typeof value === 'object' ? JSON.stringify(value) : value ?? 'unknown'}`;
-                html += `<div>${text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')}</div>`;
-            }
-            html += '</td>';
-            html += `<td style="white-space:nowrap;">${actions}</td>`;
-            html += `</tr>`;
-            
-            if (r.status === 'error' && r.error_message) {
-                html += `<tr><td colspan="6" style="color:#ef4444; font-size:0.85rem; padding:4px 12px;">❌ ${r.error_message}</td></tr>`;
-            }
-        }
-        
-        html += '</tbody></table>';
-        container.innerHTML = html;
-    } catch (err) {
-        container.innerHTML = `<p style="color:#ef4444; text-align:center; padding:16px;">Lỗi: ${err.message}</p>`;
-    }
-}
-
-function supplementGenerationFailed(data) {
-    const failed = /fail|error|missing|needs_confirmation/i;
-    const records = data.records || [data.record || data];
-    return records.some(record => [record.status, record.watermark_status, record.processing?.watermark, record.processing?.exif]
-        .some(value => failed.test(typeof value === 'object' ? value?.status || '' : value || '')));
-}
-
-async function supplementProcess(recordId) {
-    if (!await confirmAction('Bạn có chắc muốn xử lý record này?')) return;
-    try {
-        const resp = await fetch('/api/supplement/process', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ record_id: recordId })
-        });
-        const data = await resp.json();
-        if (resp.ok && data.success && !supplementGenerationFailed(data)) {
-            alert('✅ Xử lý thành công!');
-        } else {
-            alert('❌ Lỗi: ' + (data.error || 'Không rõ'));
-        }
-        supplementLoadRecords();
-    } catch (err) {
-        alert('❌ Lỗi: ' + err.message);
-    }
-}
-
-async function supplementProcessAll() {
-    if (!await confirmAction('Xử lý tất cả ảnh đang chờ?')) return;
-    try {
-        const resp = await fetch('/api/supplement/process', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({})
-        });
-        const data = await resp.json();
-        if (resp.ok && data.success && !supplementGenerationFailed(data)) {
-            const count = data.records ? data.records.length : 0;
-            alert(`✅ Đã xử lý ${count} ảnh!`);
-        } else {
-            alert('❌ Lỗi: ' + (data.error || 'Không rõ'));
-        }
-        supplementLoadRecords();
-    } catch (err) {
-        alert('❌ Lỗi: ' + err.message);
-    }
-}
-
-function supplementDownload(recordId) {
-    window.open(`/api/supplement/download/${recordId}`, '_blank');
-}
-
-async function supplementPreview(recordId) {
-    const modal = document.getElementById('supplement-preview-modal');
-    const img = document.getElementById('supp-preview-img');
-    const title = document.getElementById('supp-preview-title');
-    const validationDiv = document.getElementById('supp-preview-validation');
-    
-    img.src = `/api/supplement/preview/${recordId}?t=${Date.now()}`;
-    title.textContent = `Preview - ${recordId}`;
-    validationDiv.innerHTML = 'Đang kiểm tra chất lượng...';
-    modal.style.display = 'flex';
-    
-    // Load validation
-    try {
-        const resp = await fetch(`/api/supplement/validate/${recordId}`);
-        const data = await resp.json();
-        if (data.success && data.validation) {
-            const v = data.validation;
-            let html = '<div style="padding:8px; background:var(--bg-secondary); border-radius:8px; font-size:0.88rem;">';
-            html += `<p style="margin:0 0 6px;"><strong>Kết quả kiểm tra:</strong> ${v.valid ? '✅ Đạt' : '❌ Không đạt'}</p>`;
-            if (v.checks) {
-                for (const [key, check] of Object.entries(v.checks)) {
-                    html += `<p style="margin:2px 0;">${check.ok ? '✅' : '❌'} ${key}: ${JSON.stringify(check)}</p>`;
-                }
-            }
-            if (v.warnings && v.warnings.length > 0) {
-                html += '<p style="margin:6px 0 0; color:#f59e0b;">⚠️ ' + v.warnings.join(' | ') + '</p>';
-            }
-            html += '</div>';
-            validationDiv.innerHTML = html;
-        } else {
-            validationDiv.innerHTML = '';
-        }
-    } catch {
-        validationDiv.innerHTML = '';
-    }
-}
-
-async function supplementDelete(recordId) {
-    if (!await confirmAction('Xóa record ' + recordId + '? File ảnh liên quan cũng sẽ bị xóa.')) return;
-    try {
-        const resp = await fetch('/api/supplement/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ record_id: recordId })
-        });
-        const data = await resp.json();
-        if (resp.ok && data.success) {
-            supplementLoadRecords();
-        } else {
-            alert('❌ Lỗi xóa: ' + (data.error || 'Không rõ'));
-        }
-    } catch (err) {
-        alert('❌ Lỗi: ' + err.message);
-    }
-}
-
-async function supplementLoadMissing() {
-    const card = document.getElementById('supplement-missing-card');
-    const list = document.getElementById('supplement-missing-list');
-    card.style.display = 'block';
-    list.innerHTML = '<p style="text-align:center; color:var(--text-secondary);">Đang quét file chấm công...</p>';
-    
-    try {
-        const resp = await fetch('/api/supplement/missing');
-        const data = await resp.json();
-        
-        if (!data.success || !data.missing || data.missing.length === 0) {
-            list.innerHTML = '<p style="text-align:center; color:#22c55e; padding:12px;">✅ Không có ngày thiếu ảnh nào!</p>';
-            return;
-        }
-        
-        let html = '<table class="data-table" style="width:100%; font-size:0.88rem;">';
-        html += '<thead><tr><th>Nhân viên</th><th>Ngày</th><th>Thứ</th><th>Vấn đề</th><th></th></tr></thead><tbody>';
-        
-        for (const m of data.missing) {
-            html += '<tr>';
-            html += `<td>${m.person_name || ''}</td>`;
-            html += `<td>${m.date || ''}</td>`;
-            html += `<td>${m.weekday || ''}</td>`;
-            html += `<td style="color:#f59e0b;">${m.issue_description || ''}</td>`;
-            html += `<td><button class="btn btn-primary btn-sm" onclick="supplementFillFromMissing('${m.employee_id || ''}','${m.date}')">Bổ sung</button></td>`;
-            html += '</tr>';
-        }
-        
-        html += '</tbody></table>';
-        html += `<p style="margin-top:8px; font-size:0.85rem; color:var(--text-secondary);">Tổng: ${data.missing.length} bản ghi thiếu</p>`;
-        list.innerHTML = html;
-    } catch (err) {
-        list.innerHTML = `<p style="color:#ef4444;">❌ Lỗi: ${err.message}</p>`;
-    }
-}
-
-function supplementFillFromMissing(name, date) {
-    // Convert dd/mm/yyyy to yyyy-mm-dd for the date input
-    let isoDate = date;
-    if (date && date.includes('/')) {
-        const parts = date.split('/');
-        if (parts.length === 3) {
-            isoDate = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-        }
-    }
-    const employee = allEmployeesList.find(employee => employee.employee_id === name);
-    document.getElementById('supp-employee').value = employee?.employee_id || '';
-    setDatePickerValue(document.getElementById('supp-date'), isoDate);
-    document.getElementById('supp-time').value = '';
-    // Scroll to upload form
-    document.getElementById('supplement-upload-form').scrollIntoView({ behavior: 'smooth' });
-}
 
 async function confirmEmployeeIdentity(employee_id) {
     const payroll_code = prompt('Mã chấm công chính xác (giữ số 0 đầu):');

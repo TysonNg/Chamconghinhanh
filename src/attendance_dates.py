@@ -39,7 +39,11 @@ def resolve_day_folder(project_dir: Path, attendance_date: date) -> DayResolutio
         except (ValueError, OSError, AttributeError):
             return DayResolution("ambiguous", None, "Mapping thư mục cũ không hợp lệ")
     candidates, unmapped = [], False
-    for folder in root.iterdir():
+    # Only four names can match this day, even in a multi-year project.
+    names = (attendance_date.isoformat(), attendance_date.strftime("%d-%m-%Y"),
+             f"{attendance_date.day:02d}", str(attendance_date.day))
+    for name in dict.fromkeys(names):
+        folder = root / name
         if not folder.is_dir() or folder.is_symlink() or not folder.resolve().is_relative_to(root.resolve()):
             continue
         folder_date = None

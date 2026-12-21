@@ -112,3 +112,72 @@ def test_listing_exposes_shift_without_losing_legacy_or_bad_metadata(tmp_path):
     assert photos["afternoon.png"]["send_time"] == "16:00:00"
     assert photos["legacy.png"]["shift"] == "unknown"
     assert photos["broken.png"]["shift"] == "unknown"
+
+
+def test_gallery_thumbnail_reuses_decoding_and_checks_visibility(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    folder = tmp_path / "Site" / "2026-09-01"
+    folder.mkdir(parents=True)
+    path = folder / "sample.png"
+    Image.new("RGB", (1440, 720), "red").save(path)
+    info = client.get("/api/photos/daily/2026-09-01?project=Site").json["photos"][0]
+    url = info["thumbnail_url"]
+    with client.get(info["url"]) as original:
+        assert original.data == path.read_bytes()
+    with client.get(url) as response:
+        assert response.mimetype == "image/jpeg"
+        assert Image.open(io.BytesIO(response.data)).size == (360, 180)
+        tag = response.headers["ETag"]
+        first = response.data
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("cached view must not rescan the day or decode again")
+        patch.setattr(Path, "iterdir", unexpected)
+        patch.setattr(Image, "open", unexpected)
+        assert client.get(url, headers={"If-None-Match": tag}).status_code == 304
+        with client.get(info["url"]) as original:
+            assert original.status_code == 200
+
+    Image.new("RGB", (800, 800), "blue").save(path)
+    assert client.get(url).data != first
+    metadata = path.with_suffix(".png.json")
+    metadata.write_text('{"source":"supplement_original"}')
+    for link in (url, info["url"]):
+        assert client.get(link).status_code == 404
+    path.unlink()
+    assert client.get(url).status_code == 404
+
+
+def test_calendar_only_recounts_changed_days(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    url = "/api/photos/daily?project=Site&period=2026-09"
+    for day in ("01", "02"):
+        folder = tmp_path / "Site" / ("2026-09-" + day)
+        folder.mkdir(parents=True)
+        (folder / "a.png").write_bytes(photo().getvalue())
+    def counts():
+        return [d["image_count"] for d in client.get(url).json["days"][:2]]
+
+    assert counts() == [1, 1]
+    visited = []
+    original = Path.iterdir
+    def tracked(path):
+        if path.parent.name == "Site":
+            visited.append(path.name)
+        return original(path)
+    monkeypatch.setattr(Path, "iterdir", tracked)
+    assert counts() == [1, 1]
+    assert not visited
+    client.post("/api/photos/daily/upload", data={
+        "project": "Site", "date": "2026-09-02", "files": (photo(), "b.png")})
+    assert counts() == [1, 2]
+    assert visited == ["2026-09-02"]
+    client.post("/api/photos/daily/delete", json={
+        "project": "Site", "date": "2026-09-02", "filename": "b.png"})
+    assert counts() == [1, 1]
+    meta = folder / "a.png.json"
+    meta.write_text('{}')
+    assert counts() == [1, 1]
+    meta.write_text('{"source":"supplement_original"}')
+    assert counts() == [1, 0]
+    assert client.get(url.replace("Site", "Other")).json["days"][0]["image_count"] == 0

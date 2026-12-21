@@ -9,6 +9,7 @@ import uuid
 from flask import Blueprint, jsonify, request, send_file
 from PIL import Image
 from src.daily_photo_routes import safe_component
+from src.photo_inventory import image_count
 
 _EXT = {".jpg",".jpeg",".png",".bmp",".webp"}
 
@@ -81,12 +82,19 @@ def register_identity_routes(app, registry_provider, input_root):
     def projects():
         r=discover_projects()
         items=[]
-        from src.supplement_evidence import evidence_is_visible
         today_str = date.today().isoformat()
         for p in r.list_projects():
-            r.import_legacy(p["project_id"])
-            camera=Path(input_root())/p["storage_dir"]
-            photos=[x for x in camera.rglob("*") if x.is_file() and x.suffix.lower() in _EXT and evidence_is_visible(x)] if camera.exists() else []
+            camera = Path(input_root()) / p["storage_dir"]
+            photo_days = set()
+            total = 0
+            for directory, _, files in os.walk(camera):
+                if not files:
+                    continue
+                folder = Path(directory)
+                count = image_count(folder, _EXT)
+                if count:
+                    photo_days.add(folder.name)
+                    total += count
             active_emps = [
                 e for e in r.list_employees(p["project_id"])
                 if e["active"] and (
@@ -96,7 +104,7 @@ def register_identity_routes(app, registry_provider, input_root):
                 )
             ]
             items.append({**p,"name":p["storage_dir"],"employee_count":len(active_emps),
-                          "camera_days_count":len({x.parent.name for x in photos}),"camera_total_images":len(photos)})
+                          "camera_days_count":len(photo_days),"camera_total_images":total})
         return jsonify(success=True,projects=items,default_project=items[0]["name"] if items else "")
 
     @bp.get("/api/projects/report-order")
