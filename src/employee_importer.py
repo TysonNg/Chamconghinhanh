@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import openpyxl
 import xlrd
+from src.identity_registry import is_numeric_employee_name
 
 try:
     import fitz  # PyMuPDF
@@ -87,7 +88,7 @@ def clean_payroll_code(code: str) -> str:
 # Trích xuất từ Excel
 # ==============================================================================
 
-def extract_employees_from_excel(file_path: str) -> List[Dict[str, str]]:
+def extract_employees_from_excel(file_path: str, *, include_numeric=False) -> List[Dict[str, str]]:
     """
     Trích xuất danh sách nhân viên { 'name': ..., 'payroll_code': ... } từ file Excel (.xls, .xlsx).
     Hỗ trợ cả:
@@ -113,6 +114,8 @@ def extract_employees_from_excel(file_path: str) -> List[Dict[str, str]]:
     found = {}
     for rows in sheets:
         for employee in (_extract_pivot_format(rows) or _extract_table_format(rows)):
+            if not include_numeric and is_numeric_employee_name(employee['name']):
+                continue
             # Retain different names sharing a code so the import can report conflicts.
             key = (employee['payroll_code'], unicodedata.normalize('NFC', employee['name']).casefold())
             found.setdefault(key, employee)
@@ -199,10 +202,11 @@ def _extract_table_format(rows: List[List]) -> List[Dict[str, str]]:
         row = rows[r_idx]
         if not row or name_col >= len(row):
             continue
-        if not isinstance(row[name_col], str) or not row[name_col].strip():
+        value = row[name_col]
+        if not isinstance(value, str) and type(value) not in (int, float):
             continue
-        raw_name = clean_display_name(row[name_col])
-        if not raw_name or len(raw_name) < 2:
+        raw_name = clean_display_name(str(value))
+        if not raw_name or (len(raw_name) < 2 and not is_numeric_employee_name(raw_name)):
             continue
         # Bỏ qua các dòng tiêu đề phụ lặp lại
         if any(kw in normalize_vietnamese_name(raw_name) for kw in keywords['name']):
@@ -223,7 +227,7 @@ def _extract_table_format(rows: List[List]) -> List[Dict[str, str]]:
 # Trích xuất từ PDF
 # ==============================================================================
 
-def extract_employees_from_pdf(file_path: str) -> List[Dict[str, str]]:
+def extract_employees_from_pdf(file_path: str, *, include_numeric=False) -> List[Dict[str, str]]:
     """
     Trích xuất danh sách nhân viên { 'name': ..., 'payroll_code': ... } từ file PDF.
     Đọc nhanh từng trang qua PyMuPDF (fitz) và đối chiếu regex tên/mã.
@@ -272,7 +276,7 @@ def extract_employees_from_pdf(file_path: str) -> List[Dict[str, str]]:
                 emp_name = clean_display_name(m.group(1))
                 break
 
-        if emp_name and len(emp_name) >= 2:
+        if emp_name and len(emp_name) >= 2 and (include_numeric or not is_numeric_employee_name(emp_name)):
             key = (unicodedata.normalize('NFC', emp_name).casefold(), emp_id)
             if key not in found_dict:
                 found_dict[key] = {
@@ -288,13 +292,13 @@ def extract_employees_from_pdf(file_path: str) -> List[Dict[str, str]]:
 # Trích xuất tổng hợp từ File (Excel hoặc PDF)
 # ==============================================================================
 
-def extract_employees_from_file(file_path: str) -> List[Dict[str, str]]:
+def extract_employees_from_file(file_path: str, *, include_numeric=False) -> List[Dict[str, str]]:
     """Tự động phát hiện loại file và trích xuất danh sách nhân viên."""
     ext = os.path.splitext(file_path)[1].lower()
     if ext in (".xls", ".xlsx"):
-        return extract_employees_from_excel(file_path)
+        return extract_employees_from_excel(file_path, include_numeric=include_numeric)
     elif ext == ".pdf":
-        return extract_employees_from_pdf(file_path)
+        return extract_employees_from_pdf(file_path, include_numeric=include_numeric)
     else:
         raise ValueError(f"Loại file không hỗ trợ: {ext}. Vui lòng chọn file .xls, .xlsx hoặc .pdf")
 
@@ -346,6 +350,7 @@ def sync_employees_to_project(
                 if norm:
                     disk_folders_by_norm[norm] = item
 
+    employees = [e for e in employees if not is_numeric_employee_name(clean_display_name(e.get('name', '')))]
     results = {
         'total_found': len(employees),
         'bound_existing': 0,

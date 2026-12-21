@@ -38,7 +38,7 @@ def import_roster(registry, project_id, apply=False, expected_token=None):
     with registry._connect() as c:
         c.execute('BEGIN IMMEDIATE')
         # Read again under the write lock to make repeated/concurrent imports idempotent.
-        people = registry.list_employees(project_id)
+        people = registry.list_employees(project_id, include_numeric=True)
         for row in rows:
             name, code = row['name'], row['payroll_code']
             key = matching_name(name)

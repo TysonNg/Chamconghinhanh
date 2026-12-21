@@ -9,6 +9,7 @@ import uuid
 from flask import Blueprint, jsonify, request, send_file
 from PIL import Image
 from src.daily_photo_routes import safe_component
+from src.identity_registry import is_numeric_employee_name
 from src.photo_inventory import image_count
 
 _EXT = {".jpg",".jpeg",".png",".bmp",".webp"}
@@ -223,6 +224,8 @@ def register_identity_routes(app, registry_provider, input_root):
         reviewer=str(data.get("reviewer") or "system").strip()
         if not name:
             raise ValueError("Nhập tên nhân viên")
+        if is_numeric_employee_name(name):
+            raise ValueError("Tên nhân viên không được chỉ gồm số. Vui lòng nhập họ tên.")
         payroll_code = str(data.get("payroll_code") or "").strip()
         roster = load_roster(r, p['project_id'])
         if roster['filename']:
@@ -305,18 +308,22 @@ def register_identity_routes(app, registry_provider, input_root):
                 if not target_path:
                     raise ValueError(f"Không tìm thấy file: {raw_path}")
 
-            employees = extract_employees_from_file(target_path)
+            source_rows = extract_employees_from_file(target_path, include_numeric=True)
+            employees = [row for row in source_rows if not is_numeric_employee_name(row['name'])]
+            if source_rows and not employees:
+                raise ValueError('Tất cả tên nhân viên đều chỉ gồm số. Hãy kiểm tra cột họ tên. Bảng cũ được giữ nguyên.')
             if not employees:
                 raise ValueError('Không tìm thấy nhân viên trong file; bảng đối chiếu cũ chưa được thay đổi')
 
             filename = Path(file.filename if 'file' in request.files else target_path).name
-            save_roster(r, p['project_id'], filename, employees)
+            save_roster(r, p['project_id'], filename, source_rows)
 
             return jsonify(
                 success=True,
                 project=p["storage_dir"],
                 project_id=p["project_id"],
                 total_found=len(employees),
+                skipped_numeric=len(source_rows) - len(employees),
                 audit=audit_project(r, p['project_id']),
                 message='Đã đọc bảng để đối chiếu. Hồ sơ và ảnh hiện có được giữ nguyên; chọn người từ bảng để tạo mới.'
             )

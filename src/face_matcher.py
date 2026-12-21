@@ -21,6 +21,7 @@ import sqlite3
 from datetime import datetime, date
 from src.face_inference import FaceInferenceError, usable_face_representations
 from src.scan_runtime import ScanCancelled, check_scan_cancelled, report_scan_activity
+from src.identity_registry import is_numeric_employee_name
 
 # Cấu hình an toàn console Windows tránh UnicodeEncodeError
 if hasattr(sys.stdout, 'reconfigure'):
@@ -424,7 +425,7 @@ class FaceMatcher:
         supported_ext = {'.jpg', '.jpeg', '.png', '.bmp'}
 
         def _add_person_images(p_name: str, paths: List[str], proj_name: Optional[str] = None):
-            if not paths:
+            if not paths or is_numeric_employee_name(p_name):
                 return
             self.portrait_cache.setdefault(p_name, []).extend(paths)
             if proj_name:

@@ -2735,6 +2735,11 @@ async function submitCreateEmployee() {
         showToast('Vui lòng nhập họ tên nhân viên', 'warning');
         return;
     }
+    if (/\p{Nd}/u.test(name) && !/\p{L}/u.test(name)) {
+        showToast('Tên nhân viên không được chỉ gồm số. Vui lòng nhập họ tên.', 'warning');
+        nameInput.focus();
+        return;
+    }
 
     const valid_from = '2000-01-01';
     const reviewer = 'system';
@@ -2873,6 +2878,9 @@ async function previewUploadedRoster(rosterToken = null) {
             }
             if (!isCurrent()) return;
             if (!imported.success) throw new Error(imported.error);
+            if (imported.skipped_numeric) {
+                showToast(`Đã bỏ qua ${imported.skipped_numeric} dòng có tên nhân viên chỉ gồm số.`, 'warning');
+            }
         }
         const preview = await apiPost('/api/portraits/import-roster', {project_id: projectId, authoritative: true, roster_token: rosterToken, selections: state.selections, skipped: state.skipped});
         if (!isCurrent()) return;

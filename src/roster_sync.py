@@ -8,7 +8,7 @@ import uuid
 
 from src.employee_audit import load_roster, current_assignment
 from src.roster_import import matching_name
-from src.identity_registry import _day
+from src.identity_registry import _day, is_numeric_employee_name
 
 
 def sync_roster(r, project_id, apply=False, expected_token=None, effective_date=None, selections=None, skipped=None):
@@ -48,7 +48,8 @@ def sync_roster(r, project_id, apply=False, expected_token=None, effective_date=
     all_people = []
     for pid in projects:
         r.import_legacy(pid)
-        all_people.extend(r.list_employees(pid))
+        # A later valid roster may correct an old numeric name by its local code.
+        all_people.extend(r.list_employees(pid, include_numeric=pid == project_id))
     local = [e for e in all_people if e['project_id'] == project_id]
     rows = list({(row['payroll_code'], matching_name(row['name'])): row for row in roster['rows']}.values())
     codes = Counter(row['payroll_code'] for row in rows)
@@ -56,7 +57,9 @@ def sync_roster(r, project_id, apply=False, expected_token=None, effective_date=
     if set(skipped)-keys:
         raise ValueError('Bảng đã thay đổi; xem trước lại danh sách bỏ qua')
     plan = []
-    protected = set()
+    ignored_codes = set(roster.get('ignored_codes', []))
+    protected = {e['employee_id'] for e in local if is_numeric_employee_name(e['display_name'])
+                 or any(m['payroll_code'] in ignored_codes for m in e['memberships'])}
     for row in rows:
         code, name = row['payroll_code'], row['name']
         key = matching_name(name)

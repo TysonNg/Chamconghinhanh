@@ -4,6 +4,7 @@ import json
 import unicodedata
 from datetime import date
 from src.employee_importer import normalize_vietnamese_name
+from src.identity_registry import is_numeric_employee_name
 
 
 def name_key(value):
@@ -21,7 +22,16 @@ def load_roster(registry, project_id):
     with registry._connect() as c:
         c.execute('CREATE TABLE IF NOT EXISTS audit_rosters (project_id TEXT PRIMARY KEY, filename TEXT NOT NULL, rows_json TEXT NOT NULL)')
         row = c.execute('SELECT filename, rows_json FROM audit_rosters WHERE project_id=?', (project_id,)).fetchone()
-    return {'filename': row['filename'], 'rows': json.loads(row['rows_json'])} if row else {'filename': '', 'rows': []}
+    if not row:
+        return {'filename': '', 'rows': []}
+    # Keep codes from rejected rows so sync won't retire a valid employee
+    # just because this month's spreadsheet used a number as their name.
+    raw = json.loads(row['rows_json'])
+    rows = [entry for entry in raw if not is_numeric_employee_name(entry['name'])]
+    ignored = sorted({entry['payroll_code'] for entry in raw
+                      if is_numeric_employee_name(entry['name']) and entry.get('payroll_code')})
+    return {'filename': row['filename'] if rows else '', 'rows': rows,
+            **({'ignored_codes': ignored} if ignored else {})}
 
 
 def save_roster(registry, project_id, filename, rows):

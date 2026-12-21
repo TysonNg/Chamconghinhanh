@@ -364,3 +364,73 @@ def test_project_counts_share_gallery_cache_and_keep_format_filter(tmp_path, mon
         assert c.get("/api/photos/daily?project=Site&period=2026-09").json["days"][0]["image_count"] == 2
     (folder / "sample.png").unlink()
     assert metrics() == (0, 0)
+
+
+@pytest.mark.parametrize("name", ["155", " 00213 ", "8 000 002", "8000016.0", "１２３", 8000021])
+def test_numeric_names_are_rejected_but_numeric_codes_are_valid(tmp_path, name):
+    c, r = client(tmp_path)
+    pid = r.register_project("Site")["project_id"]
+    url = "/api/portraits/employee/create"
+    assert c.post(url, json={"project_id": pid, "name": name, "payroll_code": "00155"}).status_code == 400
+    assert not r.list_employees(pid, include_numeric=True)
+    assert c.post(url, json={"project_id": pid, "name": "Nguyễn Văn An 2", "payroll_code": "00155"}).status_code == 200
+    assert c.get("/api/portraits?project=Site").json["employees"][0]["payroll_code"] == "00155"
+
+
+def test_numeric_legacy_and_existing_records_hidden_without_deleting_data(tmp_path):
+    from src.employee_audit import save_roster
+    from src.roster_sync import sync_roster
+
+    c, r = client(tmp_path)
+    pid = r.register_project("Site")["project_id"]
+    root = r.project_portrait_dir(pid)
+    (root / "8000026").mkdir(parents=True)
+    (root / "213.png").write_bytes(photo().getvalue())
+    (root / "8000026" / "a.png").write_bytes(photo().getvalue())
+    with r._connect() as db:
+        db.execute("INSERT INTO employees(employee_id, display_name) VALUES ('old', '155')")
+    r.assign_employee(pid, "old", "00155", "2000-01-01")
+    r.bind_portrait(pid, "old", "8000026", "test")
+    assert c.get("/api/portraits?project=Site").json["total"] == 0
+    assert c.get("/api/projects").json["projects"][0]["employee_count"] == 0
+    assert r.portrait_paths(pid, "old", "2026-09-01") == []
+    assert len(r.list_employees(pid, include_numeric=True)) == 1
+    assert (root / "213.png").exists()
+    save_roster(r, pid, "fixed.xlsx", [{"name":"Lê Văn An", "payroll_code":"00155"}])
+    preview = sync_roster(r, pid)
+    assert preview["renamed"] == 1
+    sync_roster(r, pid, True, preview["roster_token"])
+    restored = c.get("/api/portraits?project=Site").json["employees"]
+    assert [(e["employee_id"], e["name"], e["image_count"]) for e in restored] == [("old", "Lê Văn An", 1)]
+
+
+def test_numeric_roster_rows_do_not_create_or_retire_employees(tmp_path):
+    import openpyxl
+    from src.employee_importer import extract_employees_from_excel
+    from src.roster_sync import sync_roster
+
+    c, r = client(tmp_path)
+    pid = r.register_project("Site")["project_id"]
+    eid = r.create_employee("Trần Văn Bình")["employee_id"]
+    r.assign_employee(pid, eid, "00155", "2000-01-01")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Mã nhân viên", "Tên nhân viên"])
+    ws.append(["00155", "155"])
+    ws.append(["00213", 213])
+    ws.append(["8000002", "Lê Văn An"])
+    source = tmp_path / "names.xlsx"
+    wb.save(source)
+    assert extract_employees_from_excel(str(source)) == [{"name":"Lê Văn An", "payroll_code":"8000002"}]
+    def upload():
+        with source.open("rb") as f:
+            return c.post("/api/portraits/import-file", data={"project_id":pid, "file":f})
+    result = upload().json
+    assert result["total_found"] == 1 and result["skipped_numeric"] == 2
+    preview = sync_roster(r, pid)
+    assert preview["outside_roster"] == []
+    assert [row["name"] for row in preview["rows"]] == ["Lê Văn An"]
+    ws.delete_rows(4)
+    wb.save(source)
+    assert upload().status_code == 400
+    assert sync_roster(r, pid)["roster_token"] == preview["roster_token"]

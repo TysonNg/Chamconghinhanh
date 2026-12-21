@@ -21,6 +21,12 @@ def _casefold_unicode(value):
     """
     return unicodedata.normalize('NFC', value).casefold()
 
+def is_numeric_employee_name(value):
+    """A payroll number, including formatted digits, is not a person's name."""
+    text = str(value)
+    return any(c.isdecimal() for c in text) and not any(c.isalpha() for c in text)
+
+
 def _is_uuid_like(value):
     """Kiểm tra chuỗi có phải dạng UUID/hex kỹ thuật (không phải họ tên người)."""
     if not isinstance(value, str):
@@ -186,6 +192,8 @@ class IdentityRegistry:
     def create_employee(self, name, auto_code=False):
         if not isinstance(name,str) or not name.strip():
             raise ValueError("Thiếu tên nhân viên")
+        if is_numeric_employee_name(name):
+            raise ValueError("Tên nhân viên không được chỉ gồm số")
         eid = uuid.uuid4().hex
         with self._connect() as c:
             c.execute("INSERT INTO employees(employee_id,display_name) VALUES(?,?)",(eid,name.strip()))
@@ -316,6 +324,9 @@ class IdentityRegistry:
         if not self.is_member(project_id,employee_id,on_date):
             return []
         with self._connect() as c:
+            employee = c.execute("SELECT display_name FROM employees WHERE employee_id=?", (employee_id,)).fetchone()
+            if not employee or is_numeric_employee_name(employee["display_name"]):
+                return []
             rows=c.execute("SELECT relative_path FROM portrait_bindings WHERE project_id=? AND employee_id=?",
                            (project_id,employee_id)).fetchall()
         result=[]
@@ -361,6 +372,8 @@ class IdentityRegistry:
                             self._bind(c, project_id, target_eid, rel, "system")
                     continue
 
+                if is_numeric_employee_name(stem_or_name):
+                    continue
                 if c.execute("SELECT 1 FROM legacy_sources WHERE project_id=? AND relative_path=?",(project_id,rel)).fetchone():
                     continue
                 bindings=c.execute("SELECT relative_path FROM portrait_bindings WHERE project_id=?",(project_id,)).fetchall()
@@ -398,7 +411,7 @@ class IdentityRegistry:
             for row in sources:
                 self._bind(c,project_id,employee_id,row["relative_path"],reviewer)
 
-    def list_employees(self,project_id):
+    def list_employees(self, project_id, *, include_numeric=False):
         with self._connect() as c:
             paused = {row[0] for row in c.execute('SELECT employee_id FROM employee_scan_pauses WHERE project_id=?', (project_id,))}
             rows=c.execute("""SELECT e.*, (SELECT code FROM employee_internal_codes WHERE employee_id=e.employee_id) AS internal_code FROM employees e WHERE employee_id IN
@@ -406,6 +419,8 @@ class IdentityRegistry:
                 ORDER BY e.display_name,e.employee_id""",(project_id,project_id)).fetchall()
             items=[]
             for row in rows:
+                if not include_numeric and is_numeric_employee_name(row["display_name"]):
+                    continue
                 item=dict(row)
                 item['scan_paused'] = item['employee_id'] in paused
                 if c.execute("SELECT 1 FROM project_employee_archives WHERE project_id=? AND employee_id=?",
